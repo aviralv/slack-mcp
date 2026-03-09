@@ -6,7 +6,6 @@ Slack MCP server for Claude Code. Search messages, read channel history, send me
 
 - macOS (Firefox profile paths are macOS-specific)
 - Firefox with an active Slack session at `app.slack.com`
-- [token-ferret](https://github.tools.sap/I578221/token-ferret) for initial token extraction
 
 ## Setup
 
