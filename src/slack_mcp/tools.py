@@ -1,0 +1,445 @@
+"""MCP tool definitions for Slack."""
+
+import re
+from typing import Annotated
+
+from fastmcp import Context
+
+from slack_mcp.auth import AuthenticationError, TokenManager
+from slack_mcp.config import SlackConfig
+from slack_mcp.slack_client import SlackAPIError, SlackClient
+
+
+def _get_deps(ctx: Context) -> tuple[TokenManager, SlackConfig]:
+    lc = ctx.request_context.lifespan_context
+    return lc["auth"], lc["config"]
+
+
+async def _slack_call(auth: TokenManager, config: SlackConfig, method: str, **kwargs) -> dict:
+    """Execute a Slack API call with automatic re-auth on invalid_auth."""
+    xoxc, d_cookie = auth.get_credentials()
+    try:
+        async with SlackClient(config.base_url, xoxc, d_cookie) as client:
+            return await client.api_call(method, **kwargs)
+    except SlackAPIError as e:
+        if e.error == "invalid_auth":
+            # Try re-extracting from Firefox
+            try:
+                auth.invalidate()
+                auth.refresh_from_firefox()
+            except AuthenticationError:
+                raise SlackAPIError(
+                    "invalid_auth — token expired. Re-extract: slack-mcp-auth",
+                    method,
+                )
+            xoxc, d_cookie = auth.get_credentials()
+            async with SlackClient(config.base_url, xoxc, d_cookie) as client:
+                return await client.api_call(method, **kwargs)
+        raise
+
+
+def _format_message(msg: dict, users: dict | None = None) -> str:
+    """Format a single Slack message for display."""
+    user_id = msg.get("user", "unknown")
+    user_name = user_id
+    if users and user_id in users:
+        user_name = users[user_id]
+
+    text = msg.get("text", "")
+    ts = msg.get("ts", "")
+    thread_ts = msg.get("thread_ts")
+    reply_count = msg.get("reply_count", 0)
+
+    parts = [f"**{user_name}** ({ts}):"]
+    parts.append(text)
+    if thread_ts and reply_count:
+        parts.append(f"_({reply_count} replies in thread)_")
+    return "\n".join(parts)
+
+
+def _format_messages(messages: list[dict], users: dict | None = None) -> str:
+    """Format a list of messages for display."""
+    if not messages:
+        return "_No messages found._"
+    return "\n\n---\n\n".join(_format_message(m, users) for m in messages)
+
+
+async def _resolve_user_names(auth: TokenManager, config: SlackConfig, user_ids: set[str]) -> dict[str, str]:
+    """Resolve user IDs to display names. Best-effort, returns ID on failure."""
+    names = {}
+    for uid in user_ids:
+        try:
+            data = await _slack_call(auth, config, "users.info", user=uid)
+            profile = data.get("user", {}).get("profile", {})
+            names[uid] = profile.get("real_name") or profile.get("display_name") or uid
+        except Exception:
+            names[uid] = uid
+    return names
+
+
+def register_tools(mcp):
+    """Register all Slack tools on the FastMCP instance."""
+
+    @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})
+    async def slack_search(
+        ctx: Context,
+        query: Annotated[str, "Search query (supports Slack search syntax like 'from:@user in:#channel')"],
+        count: Annotated[int, "Number of results to return (1-100)"] = 20,
+        sort: Annotated[str, "Sort by: 'timestamp' (newest first) or 'score' (most relevant)"] = "timestamp",
+        search_type: Annotated[str, "What to search: 'messages', 'files', or 'both'"] = "messages",
+    ) -> str:
+        """Search Slack messages and files.
+
+        Supports Slack search syntax: from:@user, in:#channel, before:2024-01-01, has:link, etc.
+        """
+        auth, config = _get_deps(ctx)
+        parts = []
+
+        if search_type in ("messages", "both"):
+            data = await _slack_call(
+                auth, config, "search.messages",
+                query=query, count=str(count), sort=sort,
+            )
+            matches = data.get("messages", {}).get("matches", [])
+            total = data.get("messages", {}).get("total", 0)
+            parts.append(f"## Messages ({total} total, showing {len(matches)})\n")
+            for m in matches:
+                channel_name = m.get("channel", {}).get("name", "unknown")
+                user = m.get("username", m.get("user", "unknown"))
+                text = m.get("text", "")
+                ts = m.get("ts", "")
+                permalink = m.get("permalink", "")
+                parts.append(f"**{user}** in #{channel_name} ({ts}):")
+                parts.append(text)
+                if permalink:
+                    parts.append(f"[Link]({permalink})")
+                parts.append("---")
+
+        if search_type in ("files", "both"):
+            data = await _slack_call(
+                auth, config, "search.files",
+                query=query, count=str(count),
+            )
+            matches = data.get("files", {}).get("matches", [])
+            total = data.get("files", {}).get("total", 0)
+            parts.append(f"## Files ({total} total, showing {len(matches)})\n")
+            for f in matches:
+                name = f.get("name", "unnamed")
+                filetype = f.get("filetype", "")
+                user = f.get("user", "unknown")
+                parts.append(f"- **{name}** ({filetype}) by {user}")
+
+        return "\n".join(parts) if parts else "_No results._"
+
+    @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})
+    async def slack_channel_history(
+        ctx: Context,
+        channel: Annotated[str, "Channel ID (e.g. C0A28Q1BUR1) or channel name (e.g. 'general', 'product-internal')"],
+        limit: Annotated[int, "Number of messages to return (1-100)"] = 20,
+        oldest: Annotated[str | None, "Only messages after this Unix timestamp"] = None,
+        latest: Annotated[str | None, "Only messages before this Unix timestamp"] = None,
+    ) -> str:
+        """Read message history from a channel or DM.
+
+        If a channel name is provided instead of an ID, the tool will look it up automatically.
+        Returns messages in reverse chronological order (newest first).
+        """
+        auth, config = _get_deps(ctx)
+
+        channel_id = channel
+        channel_display = channel
+        if not channel.startswith(("C", "D", "G")):
+            # Looks like a name, resolve it
+            channel_id, channel_display = await _resolve_channel_name(auth, config, channel)
+
+        params = {"channel": channel_id, "limit": str(limit)}
+        if oldest:
+            params["oldest"] = oldest
+        if latest:
+            params["latest"] = latest
+
+        data = await _slack_call(auth, config, "conversations.history", **params)
+        messages = data.get("messages", [])
+
+        # Resolve user names
+        user_ids = {m.get("user") for m in messages if m.get("user")}
+        users = await _resolve_user_names(auth, config, user_ids)
+
+        header = f"## #{channel_display} — {len(messages)} messages\n"
+        return header + _format_messages(messages, users)
+
+    @mcp.tool(annotations={"destructiveHint": True})
+    async def slack_send_message(
+        ctx: Context,
+        channel: Annotated[str, "Channel ID or channel name to send to"],
+        text: Annotated[str, "Message text (supports Slack markdown)"],
+    ) -> str:
+        """Send a message to a Slack channel or DM.
+
+        If a channel name is provided instead of an ID, the tool will look it up.
+        """
+        auth, config = _get_deps(ctx)
+
+        channel_id = channel
+        if not channel.startswith(("C", "D", "G")):
+            channel_id, _ = await _resolve_channel_name(auth, config, channel)
+
+        data = await _slack_call(
+            auth, config, "chat.postMessage",
+            channel=channel_id, text=text,
+        )
+        ts = data.get("ts", "")
+        return f"Message sent to {channel_id} (ts: {ts})"
+
+    @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})
+    async def slack_resolve_link(
+        ctx: Context,
+        url: Annotated[str, "Slack permalink (e.g. https://leanix.slack.com/archives/C0A28Q1BUR1/p1772719559214009)"],
+    ) -> str:
+        """Parse a Slack permalink and return the message and its thread.
+
+        Extracts channel ID and timestamp from the URL, fetches the exact message,
+        and if it's part of a thread, fetches the full thread.
+        """
+        auth, config = _get_deps(ctx)
+
+        # Parse permalink: archives/{channel_id}/p{timestamp_without_dot}
+        match = re.search(r"archives/([A-Z0-9]+)/p(\d+)", url)
+        if not match:
+            return f"Could not parse Slack link: {url}"
+
+        channel_id = match.group(1)
+        raw_ts = match.group(2)
+        # Insert dot before last 6 digits: 1772719559214009 → 1772719559.214009
+        ts = raw_ts[:-6] + "." + raw_ts[-6:]
+
+        # Fetch the exact message
+        data = await _slack_call(
+            auth, config, "conversations.history",
+            channel=channel_id, oldest=ts, latest=ts, inclusive="true", limit="1",
+        )
+        messages = data.get("messages", [])
+
+        if not messages:
+            return f"Message not found at {channel_id}/{ts}"
+
+        msg = messages[0]
+        user_ids = {msg.get("user")} if msg.get("user") else set()
+
+        # Check if there's a thread
+        thread_ts = msg.get("thread_ts")
+        thread_messages = []
+        if thread_ts:
+            thread_data = await _slack_call(
+                auth, config, "conversations.replies",
+                channel=channel_id, ts=thread_ts,
+            )
+            thread_messages = thread_data.get("messages", [])
+            user_ids.update(m.get("user") for m in thread_messages if m.get("user"))
+
+        users = await _resolve_user_names(auth, config, user_ids)
+
+        parts = [f"## Message in {channel_id}\n"]
+        parts.append(_format_message(msg, users))
+
+        if thread_messages and len(thread_messages) > 1:
+            parts.append(f"\n### Thread ({len(thread_messages)} messages)\n")
+            parts.append(_format_messages(thread_messages, users))
+
+        return "\n".join(parts)
+
+    @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})
+    async def slack_users(
+        ctx: Context,
+        query: Annotated[str, "Name (or partial name) to search for"],
+    ) -> str:
+        """Look up a Slack user by name.
+
+        Searches starred items first (fast), then existing DMs, then falls back
+        to full user list pagination if needed.
+        """
+        auth, config = _get_deps(ctx)
+        query_lower = query.lower()
+
+        # Strategy 1: Search starred items (VIP contacts, fast)
+        try:
+            stars_data = await _slack_call(auth, config, "stars.list", limit="100")
+            for item in stars_data.get("items", []):
+                if item.get("type") == "im":
+                    ch = item.get("channel", {})
+                    user_id = ch.get("user") if isinstance(ch, dict) else None
+                    if user_id:
+                        info = await _slack_call(auth, config, "users.info", user=user_id)
+                        profile = info.get("user", {}).get("profile", {})
+                        name = profile.get("real_name", "")
+                        if query_lower in name.lower():
+                            return _format_user(info.get("user", {}))
+        except Exception:
+            pass
+
+        # Strategy 2: Search existing DMs via conversations.list
+        try:
+            convos = await _slack_call(
+                auth, config, "conversations.list",
+                types="im", limit="200",
+            )
+            for ch in convos.get("channels", []):
+                user_id = ch.get("user")
+                if user_id:
+                    info = await _slack_call(auth, config, "users.info", user=user_id)
+                    profile = info.get("user", {}).get("profile", {})
+                    name = profile.get("real_name", "")
+                    if query_lower in name.lower():
+                        return _format_user(info.get("user", {}))
+        except Exception:
+            pass
+
+        # Strategy 3: Full users.list pagination (slow, 13+ pages)
+        cursor = None
+        while True:
+            params = {"limit": "200"}
+            if cursor:
+                params["cursor"] = cursor
+            data = await _slack_call(auth, config, "users.list", **params)
+            for member in data.get("members", []):
+                name = member.get("profile", {}).get("real_name", "")
+                display = member.get("profile", {}).get("display_name", "")
+                if query_lower in name.lower() or query_lower in display.lower():
+                    return _format_user(member)
+            cursor = data.get("response_metadata", {}).get("next_cursor")
+            if not cursor:
+                break
+
+        return f"No user found matching '{query}'."
+
+    @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})
+    async def slack_my_starred(
+        ctx: Context,
+        limit: Annotated[int, "Number of starred items to return (1-100)"] = 50,
+    ) -> str:
+        """List your starred (saved) items — channels, DMs, group chats, messages.
+
+        Starred items are the best way to find key contacts and channels.
+        """
+        auth, config = _get_deps(ctx)
+
+        data = await _slack_call(auth, config, "stars.list", limit=str(limit))
+        items = data.get("items", [])
+
+        if not items:
+            return "_No starred items._"
+
+        parts = [f"## Starred Items ({len(items)})\n"]
+
+        for item in items:
+            item_type = item.get("type", "unknown")
+
+            if item_type == "message":
+                msg = item.get("message", {})
+                channel = item.get("channel", "")
+                user = msg.get("user", "unknown")
+                text = msg.get("text", "")[:100]
+                parts.append(f"- **Message** in {channel} by {user}: {text}")
+
+            elif item_type == "im":
+                ch = item.get("channel", {})
+                if isinstance(ch, dict):
+                    user_id = ch.get("user", "")
+                    ch_id = ch.get("id", "")
+                    # Try to resolve user name
+                    try:
+                        info = await _slack_call(auth, config, "users.info", user=user_id)
+                        name = info.get("user", {}).get("profile", {}).get("real_name", user_id)
+                    except Exception:
+                        name = user_id
+                    parts.append(f"- **DM** with {name} (channel: {ch_id})")
+
+            elif item_type == "channel":
+                ch = item.get("channel", {})
+                if isinstance(ch, dict):
+                    name = ch.get("name", ch.get("id", ""))
+                    ch_id = ch.get("id", "")
+                    parts.append(f"- **Channel** #{name} ({ch_id})")
+
+            elif item_type == "group":
+                ch = item.get("group", {})
+                if isinstance(ch, dict):
+                    name = ch.get("name", ch.get("id", ""))
+                    ch_id = ch.get("id", "")
+                    parts.append(f"- **Group** {name} ({ch_id})")
+
+            elif item_type == "mpim":
+                ch = item.get("channel", {})
+                if isinstance(ch, dict):
+                    name = ch.get("name", ch.get("id", ""))
+                    ch_id = ch.get("id", "")
+                    parts.append(f"- **Group DM** {name} ({ch_id})")
+
+            else:
+                parts.append(f"- **{item_type}**: {str(item)[:80]}")
+
+        return "\n".join(parts)
+
+    @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})
+    async def slack_thread(
+        ctx: Context,
+        channel: Annotated[str, "Channel ID where the thread lives"],
+        thread_ts: Annotated[str, "Timestamp of the parent message (e.g. '1772719559.214009')"],
+        limit: Annotated[int, "Max replies to return (1-100)"] = 50,
+    ) -> str:
+        """Read all replies in a Slack thread.
+
+        Provide the channel ID and the parent message's timestamp.
+        """
+        auth, config = _get_deps(ctx)
+
+        data = await _slack_call(
+            auth, config, "conversations.replies",
+            channel=channel, ts=thread_ts, limit=str(limit),
+        )
+        messages = data.get("messages", [])
+
+        user_ids = {m.get("user") for m in messages if m.get("user")}
+        users = await _resolve_user_names(auth, config, user_ids)
+
+        header = f"## Thread in {channel} ({len(messages)} messages)\n"
+        return header + _format_messages(messages, users)
+
+
+# --- Helpers ---
+
+async def _resolve_channel_name(auth: TokenManager, config: SlackConfig, name: str) -> tuple[str, str]:
+    """Resolve a channel name to (channel_id, display_name)."""
+    name_clean = name.lstrip("#")
+
+    # Try public + private channels
+    for channel_type in ["public_channel,private_channel", "im,mpim"]:
+        cursor = None
+        while True:
+            params = {"types": channel_type, "limit": "200"}
+            if cursor:
+                params["cursor"] = cursor
+            data = await _slack_call(auth, config, "conversations.list", **params)
+            for ch in data.get("channels", []):
+                if ch.get("name") == name_clean:
+                    return ch["id"], name_clean
+            cursor = data.get("response_metadata", {}).get("next_cursor")
+            if not cursor:
+                break
+
+    raise SlackAPIError(f"Channel '{name}' not found", "conversations.list")
+
+
+def _format_user(user: dict) -> str:
+    """Format a user profile for display."""
+    profile = user.get("profile", {})
+    parts = [
+        f"## {profile.get('real_name', 'Unknown')}",
+        f"- **Display name**: {profile.get('display_name', 'N/A')}",
+        f"- **Email**: {profile.get('email', 'N/A')}",
+        f"- **Title**: {profile.get('title', 'N/A')}",
+        f"- **User ID**: {user.get('id', 'N/A')}",
+        f"- **Status**: {profile.get('status_emoji', '')} {profile.get('status_text', '')}".strip(),
+        f"- **Timezone**: {user.get('tz_label', 'N/A')}",
+    ]
+    return "\n".join(parts)
