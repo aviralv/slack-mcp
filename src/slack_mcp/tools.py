@@ -134,7 +134,7 @@ def register_tools(mcp):
     @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})
     async def slack_channel_history(
         ctx: Context,
-        channel: Annotated[str, "Channel ID (e.g. C0A28Q1BUR1) or channel name (e.g. 'general', 'product-internal')"],
+        channel: Annotated[str, "Channel ID (C...), DM ID (D...), user ID (U...), or channel name (e.g. 'general')"],
         limit: Annotated[int, "Number of messages to return (1-100)"] = 20,
         oldest: Annotated[str | None, "Only messages after this Unix timestamp"] = None,
         latest: Annotated[str | None, "Only messages before this Unix timestamp"] = None,
@@ -148,7 +148,7 @@ def register_tools(mcp):
 
         channel_id = channel
         channel_display = channel
-        if not channel.startswith(("C", "D", "G")):
+        if not channel.startswith(("C", "D", "G", "U")):
             # Looks like a name, resolve it
             channel_id, channel_display = await _resolve_channel_name(auth, config, channel)
 
@@ -171,7 +171,7 @@ def register_tools(mcp):
     @mcp.tool(annotations={"destructiveHint": True})
     async def slack_send_message(
         ctx: Context,
-        channel: Annotated[str, "Channel ID or channel name to send to"],
+        channel: Annotated[str, "Channel ID (C...), DM ID (D...), user ID (U...), or channel name"],
         text: Annotated[str, "Message text (supports Slack markdown)"],
     ) -> str:
         """Send a message to a Slack channel or DM.
@@ -181,7 +181,7 @@ def register_tools(mcp):
         auth, config = _get_deps(ctx)
 
         channel_id = channel
-        if not channel.startswith(("C", "D", "G")):
+        if not channel.startswith(("C", "D", "G", "U")):
             channel_id, _ = await _resolve_channel_name(auth, config, channel)
 
         data = await _slack_call(
