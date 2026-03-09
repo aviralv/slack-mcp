@@ -4,8 +4,9 @@ Slack MCP server for Claude Code. Search messages, read channel history, send me
 
 ## Prerequisites
 
-- macOS (Firefox profile paths are macOS-specific)
-- Firefox with an active Slack session at `app.slack.com`
+- macOS
+- [Firefox](https://www.mozilla.org/firefox/)
+- Signed into `app.slack.com` in Firefox
 
 ## Setup
 
