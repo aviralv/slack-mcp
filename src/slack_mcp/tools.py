@@ -405,6 +405,73 @@ def register_tools(mcp):
         header = f"## Thread in {channel} ({len(messages)} messages)\n"
         return header + _format_messages(messages, users)
 
+    @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})
+    async def slack_saved(
+        ctx: Context,
+        limit: Annotated[int, "Number of saved items to return (1-100)"] = 20,
+    ) -> str:
+        """List your 'Save for later' items in Slack.
+
+        Returns saved messages with their content, channel, and state.
+        These are items you marked with 'Save for later' in the Slack UI.
+        """
+        auth, config = _get_deps(ctx)
+
+        data = await _slack_call(auth, config, "saved.list", limit=str(limit))
+        items = data.get("saved_items", [])
+
+        if not items:
+            return "_No saved items._"
+
+        parts = [f"## Saved for Later ({len(items)} items)\n"]
+
+        for item in items:
+            channel_id = item.get("item_id", "")
+            ts = item.get("ts", "")
+            state = item.get("state", "")
+            date_due = item.get("date_due", 0)
+            date_snoozed = item.get("date_snoozed_until", 0)
+
+            if item.get("item_type") == "message" and ts:
+                try:
+                    msg_data = await _slack_call(
+                        auth, config, "conversations.history",
+                        channel=channel_id, oldest=ts, latest=ts,
+                        inclusive="true", limit="1",
+                    )
+                    msgs = msg_data.get("messages", [])
+                    if msgs:
+                        user_id = msgs[0].get("user", "unknown")
+                        try:
+                            info = await _slack_call(auth, config, "users.info", user=user_id)
+                            user_name = info.get("user", {}).get("profile", {}).get("real_name", user_id)
+                        except Exception:
+                            user_name = user_id
+                        text = msgs[0].get("text", "")[:200]
+                        due_str = ""
+                        if date_due:
+                            from datetime import datetime, timezone
+                            due_dt = datetime.fromtimestamp(date_due, tz=timezone.utc)
+                            due_str = f" | due: {due_dt.strftime('%Y-%m-%d %H:%M')}"
+                        if date_snoozed:
+                            from datetime import datetime, timezone
+                            snooze_dt = datetime.fromtimestamp(date_snoozed, tz=timezone.utc)
+                            due_str += f" | snoozed until: {snooze_dt.strftime('%Y-%m-%d %H:%M')}"
+                        parts.append(f"**{user_name}** in {channel_id} ({state}{due_str}):")
+                        parts.append(f"{text}")
+                        parts.append("---")
+                    else:
+                        parts.append(f"- Saved message in {channel_id} (could not fetch)")
+                        parts.append("---")
+                except Exception:
+                    parts.append(f"- Saved message in {channel_id} (ts: {ts})")
+                    parts.append("---")
+            else:
+                parts.append(f"- {item.get('item_type', 'unknown')}: {channel_id}")
+                parts.append("---")
+
+        return "\n".join(parts)
+
 
 # --- Helpers ---
 
