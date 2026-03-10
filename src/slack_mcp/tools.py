@@ -148,8 +148,9 @@ def register_tools(mcp):
 
         channel_id = channel
         channel_display = channel
-        if not channel.startswith(("C", "D", "G", "U")):
-            # Looks like a name, resolve it
+        if channel.startswith("U"):
+            channel_id, channel_display = await _resolve_user_to_dm(auth, config, channel)
+        elif not channel.startswith(("C", "D", "G")):
             channel_id, channel_display = await _resolve_channel_name(auth, config, channel)
 
         params = {"channel": channel_id, "limit": str(limit)}
@@ -181,7 +182,9 @@ def register_tools(mcp):
         auth, config = _get_deps(ctx)
 
         channel_id = channel
-        if not channel.startswith(("C", "D", "G", "U")):
+        if channel.startswith("U"):
+            channel_id, _ = await _resolve_user_to_dm(auth, config, channel)
+        elif not channel.startswith(("C", "D", "G")):
             channel_id, _ = await _resolve_channel_name(auth, config, channel)
 
         data = await _slack_call(
@@ -474,6 +477,19 @@ def register_tools(mcp):
 
 
 # --- Helpers ---
+
+async def _resolve_user_to_dm(auth: TokenManager, config: SlackConfig, user_id: str) -> tuple[str, str]:
+    """Resolve a user ID (U...) to a DM channel ID (D...) via conversations.open."""
+    data = await _slack_call(auth, config, "conversations.open", users=user_id)
+    channel = data["channel"]
+    # Try to get a friendly display name
+    try:
+        info = await _slack_call(auth, config, "users.info", user=user_id)
+        name = info.get("user", {}).get("profile", {}).get("real_name", user_id)
+    except Exception:
+        name = user_id
+    return channel["id"], f"DM with {name}"
+
 
 async def _resolve_channel_name(auth: TokenManager, config: SlackConfig, name: str) -> tuple[str, str]:
     """Resolve a channel name to (channel_id, display_name)."""
