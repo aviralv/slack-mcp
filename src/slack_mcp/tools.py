@@ -174,10 +174,12 @@ def register_tools(mcp):
         ctx: Context,
         channel: Annotated[str, "Channel ID (C...), DM ID (D...), user ID (U...), or channel name"],
         text: Annotated[str, "Message text (supports Slack markdown)"],
+        thread_ts: Annotated[str | None, "Timestamp of parent message to reply in thread"] = None,
     ) -> str:
         """Send a message to a Slack channel or DM.
 
         If a channel name is provided instead of an ID, the tool will look it up.
+        HTML messages support basic formatting: <b>bold</b>, <i>italic</i>, <br> for line breaks.
         """
         auth, config = _get_deps(ctx)
 
@@ -187,12 +189,33 @@ def register_tools(mcp):
         elif not channel.startswith(("C", "D", "G")):
             channel_id, _ = await _resolve_channel_name(auth, config, channel)
 
-        data = await _slack_call(
-            auth, config, "chat.postMessage",
-            channel=channel_id, text=text,
-        )
+        params = {"channel": channel_id, "text": text}
+        if thread_ts:
+            params["thread_ts"] = thread_ts
+
+        data = await _slack_call(auth, config, "chat.postMessage", **params)
         ts = data.get("ts", "")
         return f"Message sent to {channel_id} (ts: {ts})"
+
+    @mcp.tool(annotations={"destructiveHint": True})
+    async def slack_update_message(
+        ctx: Context,
+        channel: Annotated[str, "Channel ID (C...) where the message was posted"],
+        ts: Annotated[str, "Timestamp of the message to update (from slack_send_message response)"],
+        text: Annotated[str, "New message text (replaces entire message)"],
+    ) -> str:
+        """Update an existing Slack message.
+
+        Requires the channel ID and message timestamp (ts) from the original post.
+        """
+        auth, config = _get_deps(ctx)
+
+        data = await _slack_call(
+            auth, config, "chat.update",
+            channel=channel, ts=ts, text=text,
+        )
+        updated_ts = data.get("ts", "")
+        return f"Message updated in {channel} (ts: {updated_ts})"
 
     @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})
     async def slack_resolve_link(
@@ -492,23 +515,38 @@ async def _resolve_user_to_dm(auth: TokenManager, config: SlackConfig, user_id: 
 
 
 async def _resolve_channel_name(auth: TokenManager, config: SlackConfig, name: str) -> tuple[str, str]:
-    """Resolve a channel name to (channel_id, display_name)."""
+    """Resolve a channel name to (channel_id, display_name).
+
+    Uses search.messages as a fast single-call lookup instead of paginating
+    conversations.list (which hits rate limits on large workspaces).
+    Falls back to one page of conversations.list if search returns nothing.
+    """
     name_clean = name.lstrip("#")
 
-    # Try public + private channels
-    for channel_type in ["public_channel,private_channel", "im,mpim"]:
-        cursor = None
-        while True:
-            params = {"types": channel_type, "limit": "200"}
-            if cursor:
-                params["cursor"] = cursor
-            data = await _slack_call(auth, config, "conversations.list", **params)
-            for ch in data.get("channels", []):
-                if ch.get("name") == name_clean:
-                    return ch["id"], name_clean
-            cursor = data.get("response_metadata", {}).get("next_cursor")
-            if not cursor:
-                break
+    # Strategy 1: Use search to find channel ID (single API call)
+    try:
+        data = await _slack_call(
+            auth, config, "search.messages",
+            query=f"in:#{name_clean}", count="1",
+        )
+        matches = data.get("messages", {}).get("matches", [])
+        if matches:
+            ch = matches[0].get("channel", {})
+            ch_id = ch.get("id")
+            if ch_id:
+                return ch_id, name_clean
+    except Exception:
+        pass
+
+    # Strategy 2: Single page of conversations.list as fallback
+    for channel_type in ["public_channel,private_channel"]:
+        data = await _slack_call(
+            auth, config, "conversations.list",
+            types=channel_type, limit="200",
+        )
+        for ch in data.get("channels", []):
+            if ch.get("name") == name_clean:
+                return ch["id"], name_clean
 
     raise SlackAPIError(f"Channel '{name}' not found", "conversations.list")
 
