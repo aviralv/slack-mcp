@@ -1,6 +1,7 @@
 """MCP tool definitions for Slack."""
 
 import re
+from datetime import datetime
 from typing import Annotated
 
 from fastmcp import Context
@@ -38,6 +39,22 @@ async def _slack_call(auth: TokenManager, config: SlackConfig, method: str, **kw
         raise
 
 
+def _format_ts(ts: str) -> str:
+    """Convert a Slack Unix timestamp to local HH:MM."""
+    try:
+        return datetime.fromtimestamp(float(ts)).strftime("%H:%M")
+    except (ValueError, OSError):
+        return ts
+
+
+def _format_ts_date(ts: float) -> str:
+    """Convert a Unix timestamp to local YYYY-MM-DD HH:MM."""
+    try:
+        return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
+    except (ValueError, OSError):
+        return str(ts)
+
+
 def _format_message(msg: dict, users: dict | None = None) -> str:
     """Format a single Slack message for display."""
     user_id = msg.get("user", "unknown")
@@ -50,7 +67,7 @@ def _format_message(msg: dict, users: dict | None = None) -> str:
     thread_ts = msg.get("thread_ts")
     reply_count = msg.get("reply_count", 0)
 
-    parts = [f"**{user_name}** ({ts}):"]
+    parts = [f"**{user_name}** ({_format_ts(ts)}):"]
     parts.append(text)
     if thread_ts and reply_count:
         parts.append(f"_({reply_count} replies in thread)_")
@@ -109,7 +126,7 @@ def register_tools(mcp):
                 text = m.get("text", "")
                 ts = m.get("ts", "")
                 permalink = m.get("permalink", "")
-                parts.append(f"**{user}** in #{channel_name} ({ts}):")
+                parts.append(f"**{user}** in #{channel_name} ({_format_ts(ts)}):")
                 parts.append(text)
                 if permalink:
                     parts.append(f"[Link]({permalink})")
@@ -476,13 +493,9 @@ def register_tools(mcp):
                         text = msgs[0].get("text", "")[:200]
                         due_str = ""
                         if date_due:
-                            from datetime import datetime, timezone
-                            due_dt = datetime.fromtimestamp(date_due, tz=timezone.utc)
-                            due_str = f" | due: {due_dt.strftime('%Y-%m-%d %H:%M')}"
+                            due_str = f" | due: {_format_ts_date(date_due)}"
                         if date_snoozed:
-                            from datetime import datetime, timezone
-                            snooze_dt = datetime.fromtimestamp(date_snoozed, tz=timezone.utc)
-                            due_str += f" | snoozed until: {snooze_dt.strftime('%Y-%m-%d %H:%M')}"
+                            due_str += f" | snoozed until: {_format_ts_date(date_snoozed)}"
                         parts.append(f"**{user_name}** in {channel_id} ({state}{due_str}):")
                         parts.append(f"{text}")
                         parts.append("---")
