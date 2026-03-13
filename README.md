@@ -32,6 +32,9 @@ claude mcp add slack-mcp -- slack-mcp
 | `slack_users` | Look up a user by name |
 | `slack_my_starred` | List starred channels, DMs, and groups |
 | `slack_thread` | Read thread replies |
+| `slack_saved` | List "Save for later" items |
+| `slack_message_files` | List files attached to a message |
+| `slack_download_file` | Download a file attachment to local disk |
 
 ## How Auth Works
 

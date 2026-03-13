@@ -1,7 +1,9 @@
 """MCP tool definitions for Slack."""
 
 import re
+import tempfile
 from datetime import datetime
+from pathlib import Path
 from typing import Annotated
 
 from fastmcp import Context
@@ -37,6 +39,13 @@ async def _slack_call(auth: TokenManager, config: SlackConfig, method: str, **kw
             async with SlackClient(config.base_url, xoxc, d_cookie) as client:
                 return await client.api_call(method, **kwargs)
         raise
+
+
+async def _slack_download(auth: TokenManager, config: SlackConfig, url: str) -> bytes:
+    """Download raw bytes from a Slack URL with authentication."""
+    xoxc, d_cookie = auth.get_credentials()
+    async with SlackClient(config.base_url, xoxc, d_cookie) as client:
+        return await client.download(url)
 
 
 def _format_ts(ts: str) -> str:
@@ -510,6 +519,102 @@ def register_tools(mcp):
                 parts.append("---")
 
         return "\n".join(parts)
+
+    @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})
+    async def slack_message_files(
+        ctx: Context,
+        url: Annotated[str | None, "Slack permalink to a message (e.g. https://leanix.slack.com/archives/C.../p...)"] = None,
+        channel: Annotated[str | None, "Channel ID (alternative to URL)"] = None,
+        ts: Annotated[str | None, "Message timestamp (alternative to URL)"] = None,
+    ) -> str:
+        """List files attached to a specific Slack message.
+
+        Provide either a permalink URL, or a channel ID + message timestamp.
+        Returns file metadata (name, type, size, ID) for each attachment.
+        Use slack_download_file with a file ID to download the actual content.
+        """
+        auth, config = _get_deps(ctx)
+
+        if url:
+            match = re.search(r"archives/([A-Z0-9]+)/p(\d+)", url)
+            if not match:
+                return f"Could not parse Slack link: {url}"
+            channel_id = match.group(1)
+            raw_ts = match.group(2)
+            msg_ts = raw_ts[:-6] + "." + raw_ts[-6:]
+        elif channel and ts:
+            channel_id = channel
+            msg_ts = ts
+        else:
+            return "Provide either a `url` or both `channel` and `ts`."
+
+        data = await _slack_call(
+            auth, config, "conversations.history",
+            channel=channel_id, oldest=msg_ts, latest=msg_ts,
+            inclusive="true", limit="1",
+        )
+        messages = data.get("messages", [])
+        if not messages:
+            return f"Message not found at {channel_id}/{msg_ts}"
+
+        msg = messages[0]
+        files = msg.get("files", [])
+
+        if not files:
+            return "No files attached to this message."
+
+        parts = [f"## {len(files)} file(s) attached\n"]
+        for f in files:
+            size_kb = f.get("size", 0) / 1024
+            parts.append(
+                f"- **{f.get('name', 'unnamed')}** ({f.get('filetype', '?')}, {size_kb:.0f} KB)\n"
+                f"  ID: `{f.get('id', '?')}`\n"
+                f"  Mimetype: {f.get('mimetype', 'unknown')}"
+            )
+
+        parts.append("\nUse `slack_download_file` with a file ID to download.")
+        return "\n".join(parts)
+
+    @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})
+    async def slack_download_file(
+        ctx: Context,
+        file_id: Annotated[str, "Slack file ID (from slack_message_files output)"],
+        save_dir: Annotated[str | None, "Directory to save the file to. Defaults to a temp directory."] = None,
+    ) -> str:
+        """Download a Slack file attachment to local disk.
+
+        Fetches file metadata via files.info, then downloads the actual file.
+        Returns the local file path so you can read it with the Read tool.
+        Supports PDFs, images, text files, and any other Slack-hosted file.
+        """
+        auth, config = _get_deps(ctx)
+
+        info = await _slack_call(auth, config, "files.info", file=file_id)
+        file_meta = info.get("file", {})
+
+        download_url = file_meta.get("url_private_download") or file_meta.get("url_private")
+        if not download_url:
+            return f"No download URL available for file {file_id}. It may be an external link or snippet."
+
+        content = await _slack_download(auth, config, download_url)
+
+        filename = file_meta.get("name", f"{file_id}.bin")
+        if save_dir:
+            dest = Path(save_dir)
+        else:
+            dest = Path(tempfile.gettempdir()) / "slack-mcp-files"
+        dest.mkdir(parents=True, exist_ok=True)
+        filepath = dest / filename
+        filepath.write_bytes(content)
+
+        size_kb = len(content) / 1024
+        return (
+            f"Downloaded **{filename}** ({size_kb:.0f} KB) to:\n"
+            f"`{filepath}`\n\n"
+            f"- Type: {file_meta.get('mimetype', 'unknown')}\n"
+            f"- Title: {file_meta.get('title', filename)}\n"
+            f"- Uploaded by: {file_meta.get('user', 'unknown')}"
+        )
 
 
 # --- Helpers ---

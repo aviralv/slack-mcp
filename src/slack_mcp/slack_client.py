@@ -49,3 +49,12 @@ class SlackClient:
         if not data.get("ok"):
             raise SlackAPIError(data.get("error", "unknown"), method)
         return data
+
+    async def download(self, url: str) -> bytes:
+        """GET a URL with auth headers and return raw bytes.
+
+        Used for downloading files via url_private_download.
+        """
+        response = await self._client.get(url)
+        response.raise_for_status()
+        return response.content
