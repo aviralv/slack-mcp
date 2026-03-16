@@ -1,10 +1,13 @@
 """MCP tool definitions for Slack."""
 
+import logging
 import re
 import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated
+
+logger = logging.getLogger(__name__)
 
 from fastmcp import Context
 
@@ -46,6 +49,11 @@ async def _slack_download(auth: TokenManager, config: SlackConfig, url: str) -> 
     xoxc, d_cookie = auth.get_credentials()
     async with SlackClient(config.base_url, xoxc, d_cookie) as client:
         return await client.download(url)
+
+
+def _clamp(value: int, lo: int = 1, hi: int = 100) -> int:
+    """Clamp an integer to [lo, hi]."""
+    return max(lo, min(hi, value))
 
 
 def _format_ts(ts: str) -> str:
@@ -124,7 +132,7 @@ def register_tools(mcp):
         if search_type in ("messages", "both"):
             data = await _slack_call(
                 auth, config, "search.messages",
-                query=query, count=str(count), sort=sort,
+                query=query, count=str(_clamp(count)), sort=sort,
             )
             matches = data.get("messages", {}).get("matches", [])
             total = data.get("messages", {}).get("total", 0)
@@ -144,7 +152,7 @@ def register_tools(mcp):
         if search_type in ("files", "both"):
             data = await _slack_call(
                 auth, config, "search.files",
-                query=query, count=str(count),
+                query=query, count=str(_clamp(count)),
             )
             matches = data.get("files", {}).get("matches", [])
             total = data.get("files", {}).get("total", 0)
@@ -179,7 +187,7 @@ def register_tools(mcp):
         elif not channel.startswith(("C", "D", "G")):
             channel_id, channel_display = await _resolve_channel_name(auth, config, channel)
 
-        params = {"channel": channel_id, "limit": str(limit)}
+        params = {"channel": channel_id, "limit": str(_clamp(limit))}
         if oldest:
             params["oldest"] = oldest
         if latest:
@@ -326,8 +334,8 @@ def register_tools(mcp):
                         name = profile.get("real_name", "")
                         if query_lower in name.lower():
                             return _format_user(info.get("user", {}))
-        except Exception:
-            pass
+        except SlackAPIError as e:
+            logger.debug("stars.list lookup failed: %s", e)
 
         # Strategy 2: Search existing DMs via conversations.list
         try:
@@ -343,8 +351,8 @@ def register_tools(mcp):
                     name = profile.get("real_name", "")
                     if query_lower in name.lower():
                         return _format_user(info.get("user", {}))
-        except Exception:
-            pass
+        except SlackAPIError as e:
+            logger.debug("conversations.list DM lookup failed: %s", e)
 
         # Strategy 3: Full users.list pagination (slow, 13+ pages)
         cursor = None
@@ -375,7 +383,7 @@ def register_tools(mcp):
         """
         auth, config = _get_deps(ctx)
 
-        data = await _slack_call(auth, config, "stars.list", limit=str(limit))
+        data = await _slack_call(auth, config, "stars.list", limit=str(_clamp(limit)))
         items = data.get("items", [])
 
         if not items:
@@ -447,7 +455,7 @@ def register_tools(mcp):
 
         data = await _slack_call(
             auth, config, "conversations.replies",
-            channel=channel, ts=thread_ts, limit=str(limit),
+            channel=channel, ts=thread_ts, limit=str(_clamp(limit)),
         )
         messages = data.get("messages", [])
 
@@ -469,7 +477,7 @@ def register_tools(mcp):
         """
         auth, config = _get_deps(ctx)
 
-        data = await _slack_call(auth, config, "saved.list", limit=str(limit))
+        data = await _slack_call(auth, config, "saved.list", limit=str(_clamp(limit)))
         items = data.get("saved_items", [])
 
         if not items:
@@ -598,13 +606,16 @@ def register_tools(mcp):
 
         content = await _slack_download(auth, config, download_url)
 
-        filename = file_meta.get("name", f"{file_id}.bin")
+        raw_filename = file_meta.get("name", f"{file_id}.bin")
+        filename = Path(raw_filename).name or f"{file_id}.bin"
         if save_dir:
             dest = Path(save_dir)
         else:
             dest = Path(tempfile.gettempdir()) / "slack-mcp-files"
         dest.mkdir(parents=True, exist_ok=True)
-        filepath = dest / filename
+        filepath = (dest / filename).resolve()
+        if not str(filepath).startswith(str(dest.resolve())):
+            return f"Refusing to write outside target directory: {raw_filename}"
         filepath.write_bytes(content)
 
         size_kb = len(content) / 1024
@@ -653,8 +664,8 @@ async def _resolve_channel_name(auth: TokenManager, config: SlackConfig, name: s
             ch_id = ch.get("id")
             if ch_id:
                 return ch_id, name_clean
-    except Exception:
-        pass
+    except SlackAPIError as e:
+        logger.debug("search-based channel lookup failed: %s", e)
 
     # Strategy 2: Single page of conversations.list as fallback
     for channel_type in ["public_channel,private_channel"]:
