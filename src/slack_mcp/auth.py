@@ -124,25 +124,28 @@ class TokenManager:
         tmp = Path("/tmp/slack_mcp_ls.sqlite")
         self._copy_sqlite(db_file, tmp)
 
-        conn = sqlite3.connect(str(tmp))
         try:
-            rows = conn.execute("SELECT key, value, compression_type FROM data").fetchall()
+            conn = sqlite3.connect(str(tmp))
+            try:
+                rows = conn.execute("SELECT key, value, compression_type FROM data").fetchall()
+            finally:
+                conn.close()
+
+            tokens = []
+            for _key, value, comp_type in rows:
+                val_bytes = value if isinstance(value, bytes) else value.encode("utf-8")
+                if comp_type == 1:
+                    try:
+                        import snappy
+                        val_bytes = snappy.decompress(val_bytes)
+                    except Exception:
+                        pass
+                text = val_bytes.decode("utf-8", errors="replace")
+                tokens.extend(XOXC_RE.findall(text))
+
+            return max(tokens, key=len) if tokens else None
         finally:
-            conn.close()
-
-        tokens = []
-        for _key, value, comp_type in rows:
-            val_bytes = value if isinstance(value, bytes) else value.encode("utf-8")
-            if comp_type == 1:
-                try:
-                    import snappy
-                    val_bytes = snappy.decompress(val_bytes)
-                except Exception:
-                    pass
-            text = val_bytes.decode("utf-8", errors="replace")
-            tokens.extend(XOXC_RE.findall(text))
-
-        return max(tokens, key=len) if tokens else None
+            self._cleanup_tmp(tmp)
 
     def _extract_d_cookie(self, profile: Path) -> str | None:
         cookie_src = profile / "cookies.sqlite"
@@ -152,19 +155,31 @@ class TokenManager:
         tmp = Path("/tmp/slack_mcp_cookies.sqlite")
         self._copy_sqlite(cookie_src, tmp)
 
-        conn = sqlite3.connect(str(tmp))
         try:
-            rows = conn.execute(
-                "SELECT value FROM moz_cookies "
-                "WHERE host = '.slack.com' AND name = 'd'"
-            ).fetchall()
-        finally:
-            conn.close()
+            conn = sqlite3.connect(str(tmp))
+            try:
+                rows = conn.execute(
+                    "SELECT value FROM moz_cookies "
+                    "WHERE host = '.slack.com' AND name = 'd'"
+                ).fetchall()
+            finally:
+                conn.close()
 
-        if not rows:
-            return None
-        # Return raw URL-encoded value — Slack requires it encoded
-        return rows[0][0]
+            if not rows:
+                return None
+            return rows[0][0]
+        finally:
+            self._cleanup_tmp(tmp)
+
+    @staticmethod
+    def _cleanup_tmp(path: Path):
+        """Remove a temp SQLite file and its WAL/SHM companions."""
+        for suffix in ["", "-wal", "-shm"]:
+            p = path.parent / (path.name + suffix)
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def main():
