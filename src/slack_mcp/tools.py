@@ -72,6 +72,9 @@ def _format_ts_date(ts: float) -> str:
         return str(ts)
 
 
+_NAMED_REACTIONS = {"white_check_mark", "heavy_check_mark", "+1", "thumbsup"}
+
+
 def _format_message(msg: dict, users: dict | None = None) -> str:
     """Format a single Slack message for display."""
     user_id = msg.get("user", "unknown")
@@ -88,6 +91,20 @@ def _format_message(msg: dict, users: dict | None = None) -> str:
     parts.append(text)
     if thread_ts and reply_count:
         parts.append(f"_({reply_count} replies in thread)_")
+
+    reactions = msg.get("reactions", [])
+    if reactions:
+        reaction_parts = []
+        for r in reactions:
+            name = r.get("name", "")
+            reactor_ids = r.get("users", [])
+            if name in _NAMED_REACTIONS:
+                resolved = [users.get(uid, uid) if users else uid for uid in reactor_ids]
+                reaction_parts.append(f":{name}: ({', '.join(resolved)})")
+            else:
+                reaction_parts.append(f":{name}: ({len(reactor_ids)})")
+        parts.append(f"[reactions: {' | '.join(reaction_parts)}]")
+
     return "\n".join(parts)
 
 
