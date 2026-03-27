@@ -1,5 +1,7 @@
 """MCP tool definitions for Slack."""
 
+import asyncio
+import json as _json
 import logging
 import re
 import tempfile
@@ -42,6 +44,11 @@ async def _slack_call(auth: TokenManager, config: SlackConfig, method: str, **kw
             async with SlackClient(config.base_url, xoxc, d_cookie) as client:
                 return await client.api_call(method, **kwargs)
         raise
+
+
+async def _slack_call_with_client(client: SlackClient, method: str, **kwargs) -> dict:
+    """Execute a Slack API call using a pre-opened client (no per-call connection overhead)."""
+    return await client.api_call(method, **kwargs)
 
 
 async def _slack_download(auth: TokenManager, config: SlackConfig, url: str) -> bytes:
@@ -115,8 +122,24 @@ def _format_messages(messages: list[dict], users: dict | None = None) -> str:
     return "\n\n---\n\n".join(_format_message(m, users) for m in messages)
 
 
-async def _resolve_user_names(auth: TokenManager, config: SlackConfig, user_ids: set[str]) -> dict[str, str]:
-    """Resolve user IDs to display names. Best-effort, returns ID on failure."""
+async def _resolve_user_names(
+    auth: TokenManager, config: SlackConfig, user_ids: set[str],
+    client: SlackClient | None = None,
+) -> dict[str, str]:
+    """Resolve user IDs to display names. Parallel when a shared client is provided."""
+    if not user_ids:
+        return {}
+    if client:
+        async def _resolve_one(uid: str) -> tuple[str, str]:
+            try:
+                data = await _slack_call_with_client(client, "users.info", user=uid)
+                profile = data.get("user", {}).get("profile", {})
+                return uid, profile.get("real_name") or profile.get("display_name") or uid
+            except Exception:
+                return uid, uid
+        results = await asyncio.gather(*(_resolve_one(uid) for uid in user_ids))
+        return dict(results)
+
     names = {}
     for uid in user_ids:
         try:
@@ -643,6 +666,120 @@ def register_tools(mcp):
             f"- Title: {file_meta.get('title', filename)}\n"
             f"- Uploaded by: {file_meta.get('user', 'unknown')}"
         )
+
+    @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})
+    async def slack_batch_history(
+        ctx: Context,
+        channels: Annotated[str, "JSON array of channel/DM IDs (e.g. '[\"C06JC8DATN3\",\"D07PM8CGMML\"]')"],
+        oldest: Annotated[str | None, "Only messages after this Unix timestamp (applies to all channels)"] = None,
+        limit_per_channel: Annotated[int, "Max messages per channel (1-100)"] = 15,
+    ) -> str:
+        """Fetch history for multiple channels/DMs in one call.
+
+        Internally parallelizes Slack API requests through a single HTTP connection.
+        Channels with no messages in the time range are omitted from the output.
+        Returns a structured markdown response with per-channel sections.
+        """
+        auth, config = _get_deps(ctx)
+
+        try:
+            channel_ids = _json.loads(channels)
+        except _json.JSONDecodeError:
+            return "Error: `channels` must be a valid JSON array of strings."
+        if not isinstance(channel_ids, list) or not channel_ids:
+            return "No channels requested."
+
+        limit = _clamp(limit_per_channel)
+        sem = asyncio.Semaphore(10)
+
+        xoxc, d_cookie = auth.get_credentials()
+
+        async def _do_batch(xoxc_tok: str, d_cook: str) -> str:
+            async with SlackClient(config.base_url, xoxc_tok, d_cook) as client:
+                async def fetch_one(ch_id: str) -> tuple[str, list[dict]]:
+                    async with sem:
+                        params: dict = {"channel": ch_id, "limit": str(limit)}
+                        if oldest:
+                            params["oldest"] = oldest
+                        try:
+                            data = await _slack_call_with_client(client, "conversations.history", **params)
+                            return ch_id, data.get("messages", [])
+                        except Exception as e:
+                            logger.debug("batch_history: %s failed: %s", ch_id, e)
+                            return ch_id, []
+
+                results = await asyncio.gather(*(fetch_one(cid) for cid in channel_ids))
+                channel_messages: dict[str, list[dict]] = {cid: msgs for cid, msgs in results if msgs}
+
+                all_user_ids: set[str] = set()
+                for msgs in channel_messages.values():
+                    for m in msgs:
+                        if m.get("user"):
+                            all_user_ids.add(m["user"])
+                        for r in m.get("reactions", []):
+                            all_user_ids.update(r.get("users", []))
+
+                async def resolve_dm_name(ch_id: str) -> tuple[str, str]:
+                    async with sem:
+                        try:
+                            data = await _slack_call_with_client(client, "conversations.info", channel=ch_id)
+                            ch_info = data.get("channel", {})
+                            if ch_info.get("is_im"):
+                                other_user = ch_info.get("user", "")
+                                if other_user and other_user in users:
+                                    return ch_id, f"DM with {users[other_user]}"
+                                elif other_user:
+                                    try:
+                                        udata = await _slack_call_with_client(client, "users.info", user=other_user)
+                                        profile = udata.get("user", {}).get("profile", {})
+                                        name = profile.get("real_name") or profile.get("display_name") or other_user
+                                        return ch_id, f"DM with {name}"
+                                    except Exception:
+                                        return ch_id, f"DM ({ch_id})"
+                            name = ch_info.get("name") or ch_info.get("name_normalized") or ch_id
+                            prefix = "#" if not ch_info.get("is_mpim") else ""
+                            return ch_id, f"{prefix}{name}"
+                        except Exception:
+                            return ch_id, ch_id
+
+                users = await _resolve_user_names(auth, config, all_user_ids, client=client)
+
+                name_lookups = [cid for cid in channel_messages]
+                name_results = await asyncio.gather(*(resolve_dm_name(cid) for cid in name_lookups))
+                channel_names: dict[str, str] = dict(name_results)
+
+                active = len(channel_messages)
+                parts = [f"## Batch History ({len(channel_ids)} channels, {active} with activity)\n"]
+
+                for ch_id in channel_ids:
+                    msgs = channel_messages.get(ch_id)
+                    if not msgs:
+                        continue
+                    display = channel_names.get(ch_id, ch_id)
+                    parts.append(f"### {display} ({ch_id}) — {len(msgs)} messages\n")
+                    parts.append(_format_messages(msgs, users))
+                    parts.append("")
+
+                if not channel_messages:
+                    parts.append("_No activity in any channel for the given time range._")
+
+                return "\n".join(parts)
+
+        try:
+            return await _do_batch(xoxc, d_cookie)
+        except SlackAPIError as e:
+            if e.error == "invalid_auth":
+                try:
+                    auth.invalidate()
+                    auth.refresh_from_firefox()
+                except AuthenticationError:
+                    raise SlackAPIError(
+                        "invalid_auth — token expired. Re-extract: slack-mcp-auth",
+                        "conversations.history",
+                    )
+                xoxc, d_cookie = auth.get_credentials()
+                return await _do_batch(xoxc, d_cookie)
+            raise
 
 
 # --- Helpers ---
