@@ -38,7 +38,9 @@ mcp = FastMCP(
         "- slack_users: Look up a user by name\n"
         "- slack_my_starred: List starred channels, DMs, and group chats\n"
         "- slack_thread: Read thread replies by channel + timestamp\n"
-        "- slack_saved: List 'Save for later' items with due dates\n\n"
+        "- slack_saved: List 'Save for later' items with due dates\n"
+        "- slack_batch_history: Fetch history for multiple channels/DMs in one call "
+        "(parallel, connection-reusing)\n\n"
         "Note: slack_send_message is destructive — confirm with the user before sending."
     ),
     lifespan=lifespan,
