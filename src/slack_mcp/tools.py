@@ -122,6 +122,33 @@ def _format_messages(messages: list[dict], users: dict | None = None) -> str:
     return "\n\n---\n\n".join(_format_message(m, users) for m in messages)
 
 
+def _format_messages_json(messages: list[dict], users: dict | None = None) -> list[dict]:
+    """Return messages as structured dicts for JSON output."""
+    result = []
+    for msg in messages:
+        user_id = msg.get("user", "unknown")
+        entry = {
+            "ts": msg.get("ts", ""),
+            "user_id": user_id,
+            "user_name": users.get(user_id, user_id) if users else user_id,
+            "text": msg.get("text", ""),
+        }
+        thread_ts = msg.get("thread_ts")
+        if thread_ts:
+            entry["thread_ts"] = thread_ts
+        reply_count = msg.get("reply_count", 0)
+        if reply_count:
+            entry["reply_count"] = reply_count
+        reactions = msg.get("reactions", [])
+        if reactions:
+            entry["reactions"] = [
+                {"name": r.get("name", ""), "count": len(r.get("users", []))}
+                for r in reactions
+            ]
+        result.append(entry)
+    return result
+
+
 async def _resolve_user_names(
     auth: TokenManager, config: SlackConfig, user_ids: set[str],
     client: SlackClient | None = None,
@@ -212,6 +239,7 @@ def register_tools(mcp):
         limit: Annotated[int, "Number of messages to return (1-100)"] = 20,
         oldest: Annotated[str | None, "Only messages after this Unix timestamp"] = None,
         latest: Annotated[str | None, "Only messages before this Unix timestamp"] = None,
+        format: Annotated[str, "Output format: 'markdown' (default) or 'json' (structured data with ts, user_id, thread_ts)"] = "markdown",
     ) -> str:
         """Read message history from a channel or DM.
 
@@ -239,6 +267,13 @@ def register_tools(mcp):
         # Resolve user names
         user_ids = {m.get("user") for m in messages if m.get("user")}
         users = await _resolve_user_names(auth, config, user_ids)
+
+        if format == "json":
+            return _json.dumps({
+                "channel_id": channel_id,
+                "channel_display": channel_display,
+                "messages": _format_messages_json(messages, users),
+            }, indent=2)
 
         header = f"## #{channel_display} — {len(messages)} messages\n"
         return header + _format_messages(messages, users)
