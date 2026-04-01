@@ -94,10 +94,10 @@ def _format_message(msg: dict, users: dict | None = None) -> str:
     thread_ts = msg.get("thread_ts")
     reply_count = msg.get("reply_count", 0)
 
-    parts = [f"**{user_name}** ({_format_ts(ts)}):"]
+    parts = [f"**{user_name}** ({_format_ts(ts)}) `ts:{ts}`:"]
     parts.append(text)
     if thread_ts and reply_count:
-        parts.append(f"_({reply_count} replies in thread)_")
+        parts.append(f"_({reply_count} replies in thread — thread_ts: `{thread_ts}`)_")
 
     reactions = msg.get("reactions", [])
     if reactions:
@@ -373,7 +373,8 @@ def register_tools(mcp):
                         profile = info.get("user", {}).get("profile", {})
                         name = profile.get("real_name", "")
                         if query_lower in name.lower():
-                            return _format_user(info.get("user", {}))
+                            dm_id = ch.get("id") if isinstance(ch, dict) else None
+                            return _format_user(info.get("user", {}), dm_channel_id=dm_id)
         except SlackAPIError as e:
             logger.debug("stars.list lookup failed: %s", e)
 
@@ -390,7 +391,7 @@ def register_tools(mcp):
                     profile = info.get("user", {}).get("profile", {})
                     name = profile.get("real_name", "")
                     if query_lower in name.lower():
-                        return _format_user(info.get("user", {}))
+                        return _format_user(info.get("user", {}), dm_channel_id=ch.get("id"))
         except SlackAPIError as e:
             logger.debug("conversations.list DM lookup failed: %s", e)
 
@@ -834,7 +835,7 @@ async def _resolve_channel_name(auth: TokenManager, config: SlackConfig, name: s
     raise SlackAPIError(f"Channel '{name}' not found", "conversations.list")
 
 
-def _format_user(user: dict) -> str:
+def _format_user(user: dict, dm_channel_id: str | None = None) -> str:
     """Format a user profile for display."""
     profile = user.get("profile", {})
     parts = [
@@ -843,7 +844,11 @@ def _format_user(user: dict) -> str:
         f"- **Email**: {profile.get('email', 'N/A')}",
         f"- **Title**: {profile.get('title', 'N/A')}",
         f"- **User ID**: {user.get('id', 'N/A')}",
+    ]
+    if dm_channel_id:
+        parts.append(f"- **DM channel ID**: {dm_channel_id}")
+    parts.extend([
         f"- **Status**: {profile.get('status_emoji', '')} {profile.get('status_text', '')}".strip(),
         f"- **Timezone**: {user.get('tz_label', 'N/A')}",
-    ]
+    ])
     return "\n".join(parts)
