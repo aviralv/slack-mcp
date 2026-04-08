@@ -181,7 +181,10 @@ async def _resolve_user_names(
 def register_tools(mcp):
     """Register all Slack tools on the FastMCP instance."""
 
-    @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})
+    @mcp.tool(
+        annotations={"readOnlyHint": True, "openWorldHint": True},
+        meta={"anthropic/alwaysLoad": True, "anthropic/searchHint": "search Slack messages and files by query"},
+    )
     async def slack_search(
         ctx: Context,
         query: Annotated[str, "Search query (supports Slack search syntax like 'from:@user in:#channel')"],
@@ -232,7 +235,10 @@ def register_tools(mcp):
 
         return "\n".join(parts) if parts else "_No results._"
 
-    @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})
+    @mcp.tool(
+        annotations={"readOnlyHint": True, "openWorldHint": True},
+        meta={"anthropic/alwaysLoad": True, "anthropic/searchHint": "read channel or DM message history"},
+    )
     async def slack_channel_history(
         ctx: Context,
         channel: Annotated[str, "Channel ID (C...), DM ID (D...), user ID (U...), or channel name (e.g. 'general')"],
@@ -278,7 +284,10 @@ def register_tools(mcp):
         header = f"## #{channel_display} — {len(messages)} messages\n"
         return header + _format_messages(messages, users)
 
-    @mcp.tool(annotations={"destructiveHint": True})
+    @mcp.tool(
+        annotations={"destructiveHint": True},
+        meta={"anthropic/alwaysLoad": True, "anthropic/searchHint": "send message to Slack channel or DM"},
+    )
     async def slack_send_message(
         ctx: Context,
         channel: Annotated[str, "Channel ID (C...), DM ID (D...), user ID (U...), or channel name"],
@@ -306,7 +315,10 @@ def register_tools(mcp):
         ts = data.get("ts", "")
         return f"Message sent to {channel_id} (ts: {ts})"
 
-    @mcp.tool(annotations={"destructiveHint": True})
+    @mcp.tool(
+        annotations={"destructiveHint": True},
+        meta={"anthropic/searchHint": "update or edit an existing Slack message"},
+    )
     async def slack_update_message(
         ctx: Context,
         channel: Annotated[str, "Channel ID (C...) where the message was posted"],
@@ -326,7 +338,10 @@ def register_tools(mcp):
         updated_ts = data.get("ts", "")
         return f"Message updated in {channel} (ts: {updated_ts})"
 
-    @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})
+    @mcp.tool(
+        annotations={"readOnlyHint": True, "openWorldHint": True},
+        meta={"anthropic/searchHint": "parse Slack permalink URL into message and thread"},
+    )
     async def slack_resolve_link(
         ctx: Context,
         url: Annotated[str, "Slack permalink (e.g. https://leanix.slack.com/archives/C0A28Q1BUR1/p1772719559214009)"],
@@ -383,7 +398,10 @@ def register_tools(mcp):
 
         return "\n".join(parts)
 
-    @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})
+    @mcp.tool(
+        annotations={"readOnlyHint": True, "openWorldHint": True},
+        meta={"anthropic/searchHint": "look up Slack user by name"},
+    )
     async def slack_users(
         ctx: Context,
         query: Annotated[str, "Name (or partial name) to search for"],
@@ -448,7 +466,10 @@ def register_tools(mcp):
 
         return f"No user found matching '{query}'."
 
-    @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})
+    @mcp.tool(
+        annotations={"readOnlyHint": True, "openWorldHint": True},
+        meta={"anthropic/searchHint": "list starred channels, DMs, and group chats"},
+    )
     async def slack_my_starred(
         ctx: Context,
         limit: Annotated[int, "Number of starred items to return (1-100)"] = 50,
@@ -516,7 +537,10 @@ def register_tools(mcp):
 
         return "\n".join(parts)
 
-    @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})
+    @mcp.tool(
+        annotations={"readOnlyHint": True, "openWorldHint": True},
+        meta={"anthropic/searchHint": "read thread replies in a Slack channel"},
+    )
     async def slack_thread(
         ctx: Context,
         channel: Annotated[str, "Channel ID where the thread lives"],
@@ -541,7 +565,10 @@ def register_tools(mcp):
         header = f"## Thread in {channel} ({len(messages)} messages)\n"
         return header + _format_messages(messages, users)
 
-    @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})
+    @mcp.tool(
+        annotations={"readOnlyHint": True, "openWorldHint": True},
+        meta={"anthropic/searchHint": "list saved-for-later items in Slack"},
+    )
     async def slack_saved(
         ctx: Context,
         limit: Annotated[int, "Number of saved items to return (1-100)"] = 20,
@@ -604,7 +631,10 @@ def register_tools(mcp):
 
         return "\n".join(parts)
 
-    @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})
+    @mcp.tool(
+        annotations={"readOnlyHint": True, "openWorldHint": True},
+        meta={"anthropic/searchHint": "list files attached to a Slack message"},
+    )
     async def slack_message_files(
         ctx: Context,
         url: Annotated[str | None, "Slack permalink to a message (e.g. https://leanix.slack.com/archives/C.../p...)"] = None,
@@ -659,7 +689,10 @@ def register_tools(mcp):
         parts.append("\nUse `slack_download_file` with a file ID to download.")
         return "\n".join(parts)
 
-    @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})
+    @mcp.tool(
+        annotations={"readOnlyHint": True, "openWorldHint": True},
+        meta={"anthropic/searchHint": "download Slack file attachment to local disk"},
+    )
     async def slack_download_file(
         ctx: Context,
         file_id: Annotated[str, "Slack file ID (from slack_message_files output)"],
@@ -703,7 +736,10 @@ def register_tools(mcp):
             f"- Uploaded by: {file_meta.get('user', 'unknown')}"
         )
 
-    @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})
+    @mcp.tool(
+        annotations={"readOnlyHint": True, "openWorldHint": True},
+        meta={"anthropic/alwaysLoad": True, "anthropic/searchHint": "fetch history for multiple channels in parallel"},
+    )
     async def slack_batch_history(
         ctx: Context,
         channels: Annotated[str, "JSON array of channel/DM IDs (e.g. '[\"C06JC8DATN3\",\"D07PM8CGMML\"]')"],
