@@ -137,9 +137,12 @@ class TokenManager:
                 if comp_type == 1:
                     try:
                         import snappy
-                        val_bytes = snappy.decompress(val_bytes)
-                    except Exception:
-                        pass
+                    except ImportError:
+                        raise RuntimeError(
+                            "Firefox localStorage is snappy-compressed but python-snappy "
+                            "is not installed. Install it: pip install python-snappy"
+                        )
+                    val_bytes = snappy.decompress(val_bytes)
                 text = val_bytes.decode("utf-8", errors="replace")
                 tokens.extend(XOXC_RE.findall(text))
 
