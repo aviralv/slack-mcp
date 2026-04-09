@@ -82,7 +82,7 @@ def _format_ts_date(ts: float) -> str:
 _NAMED_REACTIONS = {"white_check_mark", "heavy_check_mark", "+1", "thumbsup"}
 
 
-def _format_message(msg: dict, users: dict | None = None) -> str:
+def _format_message(msg: dict, users: dict | None = None, show_thread_hint: bool = True) -> str:
     """Format a single Slack message for display."""
     user_id = msg.get("user", "unknown")
     user_name = user_id
@@ -96,7 +96,7 @@ def _format_message(msg: dict, users: dict | None = None) -> str:
 
     parts = [f"**{user_name}** ({_format_ts(ts)}) `ts:{ts}`:"]
     parts.append(text)
-    if thread_ts and reply_count:
+    if show_thread_hint and thread_ts and reply_count:
         parts.append(f"_({reply_count} replies in thread — thread_ts: `{thread_ts}`)_")
 
     reactions = msg.get("reactions", [])
@@ -784,7 +784,7 @@ def register_tools(mcp):
                             logger.debug("batch_history: %s failed: %s", ch_id, e)
                             return ch_id, []
 
-                async def fetch_thread(ch_id: str, thread_ts: str) -> tuple[str, list[dict]]:
+                async def fetch_thread(ch_id: str, thread_ts: str) -> tuple[tuple[str, str], list[dict]]:
                     async with sem:
                         try:
                             data = await _slack_call_with_client(
@@ -792,15 +792,15 @@ def register_tools(mcp):
                                 channel=ch_id, ts=thread_ts, limit="50",
                             )
                             messages = data.get("messages", [])
-                            return thread_ts, messages[1:]
+                            return (ch_id, thread_ts), messages[1:]
                         except Exception as e:
                             logger.debug("batch_history fetch_thread: %s/%s failed: %s", ch_id, thread_ts, e)
-                            return thread_ts, []
+                            return (ch_id, thread_ts), []
 
                 results = await asyncio.gather(*(fetch_one(cid) for cid in channel_ids))
                 channel_messages: dict[str, list[dict]] = {cid: msgs for cid, msgs in results if msgs}
 
-                thread_replies: dict[str, list[dict]] = {}
+                thread_replies: dict[tuple[str, str], list[dict]] = {}
                 if include_threads:
                     threaded: list[tuple[str, str]] = []
                     for ch_id, msgs in channel_messages.items():
@@ -811,7 +811,7 @@ def register_tools(mcp):
                         thread_results = await asyncio.gather(
                             *(fetch_thread(ch_id, ts) for ch_id, ts in threaded)
                         )
-                        thread_replies = {ts: replies for ts, replies in thread_results if replies}
+                        thread_replies = {key: replies for key, replies in thread_results if replies}
 
                 all_user_ids: set[str] = set()
                 for msgs in channel_messages.values():
@@ -870,8 +870,8 @@ def register_tools(mcp):
                         parts.append(_format_messages(msgs, users))
                     else:
                         for msg in msgs:
-                            parts.append(_format_message(msg, users))
-                            replies = thread_replies.get(msg.get("ts", ""), [])
+                            replies = thread_replies.get((ch_id, msg.get("ts", "")), [])
+                            parts.append(_format_message(msg, users, show_thread_hint=not replies))
                             if replies:
                                 parts.append(f"\n> **Thread ({len(replies)} replies):**")
                                 for reply in replies:
