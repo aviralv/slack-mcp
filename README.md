@@ -28,11 +28,13 @@ claude mcp add slack-mcp -- slack-mcp
 | `slack_search` | Search messages and files |
 | `slack_channel_history` | Read channel or DM history |
 | `slack_send_message` | Send a message to a channel or DM |
+| `slack_update_message` | Edit an existing message |
 | `slack_resolve_link` | Parse a Slack permalink into message + thread |
 | `slack_users` | Look up a user by name |
 | `slack_my_starred` | List starred channels, DMs, and groups |
 | `slack_thread` | Read thread replies |
 | `slack_saved` | List "Save for later" items |
+| `slack_batch_history` | Fetch history for multiple channels in one call |
 | `slack_message_files` | List files attached to a message |
 | `slack_download_file` | Download a file attachment to local disk |
 
