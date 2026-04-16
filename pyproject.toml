@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Slack MCP server — search, read, and interact with Slack via browser-extracted tokens"
 requires-python = ">=3.10"
 dependencies = [
-    "fastmcp>=2.0.0,<3.2.0",
+    "fastmcp>=3.2.0,<4.0.0",
     "httpx>=0.27.0",
     "pydantic>=2.0.0",
     "pydantic-settings>=2.0.0",
