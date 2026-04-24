@@ -25,3 +25,23 @@ class SlackConfig(BaseSettings):
         default="https://slack.com/api",
         description="Slack API base URL",
     )
+    cb_failure_threshold: int = Field(
+        default=5,
+        description="Circuit breaker: consecutive 5xx failures before opening",
+    )
+    cb_recovery_timeout: float = Field(
+        default=60.0,
+        description="Circuit breaker: seconds before transitioning OPEN → HALF_OPEN",
+    )
+    mark_read_tool: bool = Field(
+        default=False,
+        description="Enable the slack_mark_read tool (disabled by default)",
+    )
+    reaction_tools: bool = Field(
+        default=False,
+        description="Enable slack_add_reaction and slack_remove_reaction (disabled by default)",
+    )
+    enabled_tools: str | None = Field(
+        default=None,
+        description="Comma-separated list of tool names to register. None = all tools.",
+    )

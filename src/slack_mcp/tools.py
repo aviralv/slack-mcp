@@ -5,6 +5,7 @@ import json as _json
 import logging
 import re
 import tempfile
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated
@@ -12,10 +13,13 @@ from typing import Annotated
 logger = logging.getLogger(__name__)
 
 from fastmcp import Context
+from fastmcp.exceptions import ToolError
 
 from slack_mcp.auth import AuthenticationError, TokenManager
+from slack_mcp.cache import ChannelCache, UserCache
 from slack_mcp.config import SlackConfig
 from slack_mcp.observability import track_tool_call
+from slack_mcp.resilience import CircuitBreaker, CircuitOpenError
 from slack_mcp.slack_client import SlackAPIError, SlackClient
 
 
@@ -24,15 +28,31 @@ def _get_deps(ctx: Context) -> tuple[TokenManager, SlackConfig]:
     return lc["auth"], lc["config"]
 
 
-async def _slack_call(auth: TokenManager, config: SlackConfig, method: str, **kwargs) -> dict:
-    """Execute a Slack API call with automatic re-auth on invalid_auth."""
+def _get_cb(ctx: Context) -> CircuitBreaker:
+    return ctx.request_context.lifespan_context["cb"]
+
+
+def _get_caches(ctx: Context) -> tuple[ChannelCache, UserCache]:
+    lc = ctx.request_context.lifespan_context
+    return lc["channel_cache"], lc["user_cache"]
+
+
+async def _slack_call(
+    auth: TokenManager, config: SlackConfig, method: str, **kwargs,
+) -> dict:
+    """Execute a Slack API call with automatic re-auth on invalid_auth.
+
+    Pass _cb via kwargs to enable circuit breaker (popped before API call).
+    """
+    cb = kwargs.pop("_cb", None)
     xoxc, d_cookie = auth.get_credentials()
     try:
-        async with SlackClient(config.base_url, xoxc, d_cookie) as client:
+        async with SlackClient(config.base_url, xoxc, d_cookie, cb=cb) as client:
             return await client.api_call(method, **kwargs)
+    except CircuitOpenError as e:
+        raise ToolError(str(e)) from e
     except SlackAPIError as e:
         if e.error == "invalid_auth":
-            # Try re-extracting from Firefox
             try:
                 auth.invalidate()
                 auth.refresh_from_firefox()
@@ -42,7 +62,7 @@ async def _slack_call(auth: TokenManager, config: SlackConfig, method: str, **kw
                     method,
                 )
             xoxc, d_cookie = auth.get_credentials()
-            async with SlackClient(config.base_url, xoxc, d_cookie) as client:
+            async with SlackClient(config.base_url, xoxc, d_cookie, cb=cb) as client:
                 return await client.api_call(method, **kwargs)
         raise
 
@@ -62,6 +82,26 @@ async def _slack_download(auth: TokenManager, config: SlackConfig, url: str) -> 
 def _clamp(value: int, lo: int = 1, hi: int = 100) -> int:
     """Clamp an integer to [lo, hi]."""
     return max(lo, min(hi, value))
+
+
+_TIME_RE = re.compile(r"^(\d+)([hdwm])$", re.IGNORECASE)
+_TIME_MULTIPLIERS = {"h": 3600, "d": 86400, "w": 604800, "m": 2592000}
+
+
+def _parse_time_limit(value: str | None) -> str | None:
+    """Convert human-readable durations (1d, 2w, 3h, 1m) to Unix timestamps.
+
+    Raw Unix timestamps and None pass through unchanged.
+    """
+    if not value:
+        return value
+    match = _TIME_RE.match(value.strip())
+    if match:
+        amount = int(match.group(1))
+        unit = match.group(2).lower()
+        delta = amount * _TIME_MULTIPLIERS[unit]
+        return str(time.time() - delta)
+    return value
 
 
 def _format_ts(ts: str) -> str:
@@ -254,10 +294,28 @@ def _format_messages_json(messages: list[dict], users: dict | None = None) -> li
 async def _resolve_user_names(
     auth: TokenManager, config: SlackConfig, user_ids: set[str],
     client: SlackClient | None = None,
+    cache: UserCache | None = None,
 ) -> dict[str, str]:
     """Resolve user IDs to display names. Parallel when a shared client is provided."""
     if not user_ids:
         return {}
+
+    names: dict[str, str] = {}
+    uncached: set[str] = set()
+
+    if cache:
+        for uid in user_ids:
+            cached = cache.get(uid)
+            if cached:
+                names[uid] = cached
+            else:
+                uncached.add(uid)
+    else:
+        uncached = set(user_ids)
+
+    if not uncached:
+        return names
+
     if client:
         async def _resolve_one(uid: str) -> tuple[str, str]:
             try:
@@ -266,24 +324,40 @@ async def _resolve_user_names(
                 return uid, profile.get("real_name") or profile.get("display_name") or uid
             except Exception:
                 return uid, uid
-        results = await asyncio.gather(*(_resolve_one(uid) for uid in user_ids))
-        return dict(results)
+        results = await asyncio.gather(*(_resolve_one(uid) for uid in uncached))
+        fetched = dict(results)
+    else:
+        fetched = {}
+        for uid in uncached:
+            try:
+                data = await _slack_call(auth, config, "users.info", user=uid)
+                profile = data.get("user", {}).get("profile", {})
+                fetched[uid] = profile.get("real_name") or profile.get("display_name") or uid
+            except Exception:
+                fetched[uid] = uid
 
-    names = {}
-    for uid in user_ids:
-        try:
-            data = await _slack_call(auth, config, "users.info", user=uid)
-            profile = data.get("user", {}).get("profile", {})
-            names[uid] = profile.get("real_name") or profile.get("display_name") or uid
-        except Exception:
-            names[uid] = uid
+    if cache and fetched:
+        cache.update(fetched)
+    names.update(fetched)
     return names
 
 
-def register_tools(mcp):
+def register_tools(mcp, config: SlackConfig | None = None):
     """Register all Slack tools on the FastMCP instance."""
 
-    @mcp.tool(
+    _enabled: set[str] | None = None
+    if config and config.enabled_tools:
+        _enabled = {t.strip() for t in config.enabled_tools.split(",") if t.strip()}
+
+    def _tool(name: str, **kwargs):
+        """Return @mcp.tool(...) or a no-op decorator based on ENABLED_TOOLS."""
+        if _enabled is not None and name not in _enabled:
+            def _skip(fn):
+                return fn
+            return _skip
+        return mcp.tool(**kwargs)
+
+    @_tool("slack_search",
         annotations={"readOnlyHint": True, "openWorldHint": True},
         meta={"anthropic/alwaysLoad": True, "anthropic/searchHint": "search Slack messages and files by query"},
     )
@@ -293,6 +367,7 @@ def register_tools(mcp):
         count: Annotated[int, "Number of results to return (1-100)"] = 20,
         sort: Annotated[str, "Sort by: 'timestamp' (newest first) or 'score' (most relevant)"] = "timestamp",
         search_type: Annotated[str, "What to search: 'messages', 'files', or 'both'"] = "messages",
+        format: Annotated[str, "Output format: 'markdown' (default) or 'json'"] = "markdown",
     ) -> str:
         """Search Slack messages and files.
 
@@ -301,6 +376,8 @@ def register_tools(mcp):
         async def _run() -> str:
             auth, config = _get_deps(ctx)
             parts = []
+            json_messages = []
+            json_files = []
 
             if search_type in ("messages", "both"):
                 data = await _slack_call(
@@ -309,18 +386,28 @@ def register_tools(mcp):
                 )
                 matches = data.get("messages", {}).get("matches", [])
                 total = data.get("messages", {}).get("total", 0)
-                parts.append(f"## Messages ({total} total, showing {len(matches)})\n")
-                for m in matches:
-                    channel_name = m.get("channel", {}).get("name", "unknown")
-                    user = m.get("username", m.get("user", "unknown"))
-                    text = m.get("text", "")
-                    ts = m.get("ts", "")
-                    permalink = m.get("permalink", "")
-                    parts.append(f"**{user}** in #{channel_name} ({_format_ts(ts)}):")
-                    parts.append(text)
-                    if permalink:
-                        parts.append(f"[Link]({permalink})")
-                    parts.append("---")
+                if format == "json":
+                    for m in matches:
+                        json_messages.append({
+                            "channel_name": m.get("channel", {}).get("name", "unknown"),
+                            "user": m.get("username", m.get("user", "unknown")),
+                            "text": m.get("text", ""),
+                            "ts": m.get("ts", ""),
+                            "permalink": m.get("permalink", ""),
+                        })
+                else:
+                    parts.append(f"## Messages ({total} total, showing {len(matches)})\n")
+                    for m in matches:
+                        channel_name = m.get("channel", {}).get("name", "unknown")
+                        user = m.get("username", m.get("user", "unknown"))
+                        text = m.get("text", "")
+                        ts = m.get("ts", "")
+                        permalink = m.get("permalink", "")
+                        parts.append(f"**{user}** in #{channel_name} ({_format_ts(ts)}):")
+                        parts.append(text)
+                        if permalink:
+                            parts.append(f"[Link]({permalink})")
+                        parts.append("---")
 
             if search_type in ("files", "both"):
                 data = await _slack_call(
@@ -329,18 +416,31 @@ def register_tools(mcp):
                 )
                 matches = data.get("files", {}).get("matches", [])
                 total = data.get("files", {}).get("total", 0)
-                parts.append(f"## Files ({total} total, showing {len(matches)})\n")
-                for f in matches:
-                    name = f.get("name", "unnamed")
-                    filetype = f.get("filetype", "")
-                    user = f.get("user", "unknown")
-                    parts.append(f"- **{name}** ({filetype}) by {user}")
+                if format == "json":
+                    for f in matches:
+                        json_files.append({
+                            "name": f.get("name", "unnamed"),
+                            "filetype": f.get("filetype", ""),
+                            "url": f.get("url_private", ""),
+                            "user": f.get("user", "unknown"),
+                        })
+                else:
+                    parts.append(f"## Files ({total} total, showing {len(matches)})\n")
+                    for f in matches:
+                        name = f.get("name", "unnamed")
+                        filetype = f.get("filetype", "")
+                        user = f.get("user", "unknown")
+                        parts.append(f"- **{name}** ({filetype}) by {user}")
+
+            if format == "json":
+                payload = {"messages": json_messages, "files": json_files}
+                return _wrap_untrusted(_json.dumps(payload, indent=2))
 
             return _wrap_untrusted("\n".join(parts)) if parts else "_No results._"
 
         return await track_tool_call("slack_search", _run())
 
-    @mcp.tool(
+    @_tool("slack_channel_history",
         annotations={"readOnlyHint": True, "openWorldHint": True},
         meta={"anthropic/alwaysLoad": True, "anthropic/searchHint": "read channel or DM message history"},
     )
@@ -348,8 +448,8 @@ def register_tools(mcp):
         ctx: Context,
         channel: Annotated[str, "Channel ID (C...), DM ID (D...), user ID (U...), or channel name (e.g. 'general')"],
         limit: Annotated[int, "Number of messages to return (1-100)"] = 20,
-        oldest: Annotated[str | None, "Only messages after this Unix timestamp"] = None,
-        latest: Annotated[str | None, "Only messages before this Unix timestamp"] = None,
+        oldest: Annotated[str | None, "Only messages after this time. Accepts Unix timestamp or human shorthand: 1d, 2w, 3h, 1m (days, weeks, hours, months)"] = None,
+        latest: Annotated[str | None, "Only messages before this time. Accepts Unix timestamp or human shorthand: 1d, 2w, 3h, 1m"] = None,
         format: Annotated[str, "Output format: 'markdown' (default) or 'json' (structured data with ts, user_id, thread_ts)"] = "markdown",
     ) -> str:
         """Read message history from a channel or DM.
@@ -359,25 +459,28 @@ def register_tools(mcp):
         """
         async def _run() -> str:
             auth, config = _get_deps(ctx)
+            ch_cache, usr_cache = _get_caches(ctx)
 
             channel_id = channel
             channel_display = channel
             if channel.startswith("U"):
                 channel_id, channel_display = await _resolve_user_to_dm(auth, config, channel)
             elif not channel.startswith(("C", "D", "G")):
-                channel_id, channel_display = await _resolve_channel_name(auth, config, channel)
+                channel_id, channel_display = await _resolve_channel_name(auth, config, channel, cache=ch_cache)
 
             params = {"channel": channel_id, "limit": str(_clamp(limit))}
-            if oldest:
-                params["oldest"] = oldest
-            if latest:
-                params["latest"] = latest
+            parsed_oldest = _parse_time_limit(oldest)
+            parsed_latest = _parse_time_limit(latest)
+            if parsed_oldest:
+                params["oldest"] = parsed_oldest
+            if parsed_latest:
+                params["latest"] = parsed_latest
 
             data = await _slack_call(auth, config, "conversations.history", **params)
             messages = data.get("messages", [])
 
             user_ids = {m.get("user") for m in messages if m.get("user")}
-            users = await _resolve_user_names(auth, config, user_ids)
+            users = await _resolve_user_names(auth, config, user_ids, cache=usr_cache)
 
             if format == "json":
                 return _wrap_untrusted(_json.dumps({
@@ -391,7 +494,7 @@ def register_tools(mcp):
 
         return await track_tool_call("slack_channel_history", _run())
 
-    @mcp.tool(
+    @_tool("slack_send_message",
         annotations={"destructiveHint": True},
         meta={"anthropic/alwaysLoad": True, "anthropic/searchHint": "send message to Slack channel or DM"},
     )
@@ -408,12 +511,13 @@ def register_tools(mcp):
         """
         async def _run() -> str:
             auth, config = _get_deps(ctx)
+            ch_cache, _ = _get_caches(ctx)
 
             channel_id = channel
             if channel.startswith("U"):
                 channel_id, _ = await _resolve_user_to_dm(auth, config, channel)
             elif not channel.startswith(("C", "D", "G")):
-                channel_id, _ = await _resolve_channel_name(auth, config, channel)
+                channel_id, _ = await _resolve_channel_name(auth, config, channel, cache=ch_cache)
 
             params = {"channel": channel_id, "text": text}
             if thread_ts:
@@ -425,7 +529,7 @@ def register_tools(mcp):
 
         return await track_tool_call("slack_send_message", _run())
 
-    @mcp.tool(
+    @_tool("slack_update_message",
         annotations={"destructiveHint": True},
         meta={"anthropic/searchHint": "update or edit an existing Slack message"},
     )
@@ -451,13 +555,14 @@ def register_tools(mcp):
 
         return await track_tool_call("slack_update_message", _run())
 
-    @mcp.tool(
+    @_tool("slack_resolve_link",
         annotations={"readOnlyHint": True, "openWorldHint": True},
         meta={"anthropic/searchHint": "parse Slack permalink URL into message and thread"},
     )
     async def slack_resolve_link(
         ctx: Context,
         url: Annotated[str, "Slack permalink (e.g. https://leanix.slack.com/archives/C0A28Q1BUR1/p1772719559214009)"],
+        format: Annotated[str, "Output format: 'markdown' (default) or 'json'"] = "markdown",
     ) -> str:
         """Parse a Slack permalink and return the message and its thread.
 
@@ -466,10 +571,11 @@ def register_tools(mcp):
         """
         async def _run() -> str:
             auth, config = _get_deps(ctx)
+            _, usr_cache = _get_caches(ctx)
 
             match = re.search(r"archives/([A-Z0-9]+)/p(\d+)", url)
             if not match:
-                return f"Could not parse Slack link: {url}"
+                raise ToolError(f"Could not parse Slack link: {url}")
 
             channel_id = match.group(1)
             raw_ts = match.group(2)
@@ -497,7 +603,21 @@ def register_tools(mcp):
                 thread_messages = thread_data.get("messages", [])
                 user_ids.update(m.get("user") for m in thread_messages if m.get("user"))
 
-            users = await _resolve_user_names(auth, config, user_ids)
+            users = await _resolve_user_names(auth, config, user_ids, cache=usr_cache)
+
+            if format == "json":
+                user_id = msg.get("user", "unknown")
+                payload = {
+                    "channel_id": channel_id,
+                    "ts": ts,
+                    "message": {
+                        "user": users.get(user_id, user_id),
+                        "text": msg.get("text", ""),
+                        "ts": msg.get("ts", ""),
+                    },
+                    "thread": _format_messages_json(thread_messages, users) if thread_messages and len(thread_messages) > 1 else None,
+                }
+                return _wrap_untrusted(_json.dumps(payload, indent=2))
 
             parts = [f"## Message in {channel_id}\n"]
             parts.append(_format_message(msg, users))
@@ -510,13 +630,14 @@ def register_tools(mcp):
 
         return await track_tool_call("slack_resolve_link", _run())
 
-    @mcp.tool(
+    @_tool("slack_users",
         annotations={"readOnlyHint": True, "openWorldHint": True},
         meta={"anthropic/searchHint": "look up Slack user by name"},
     )
     async def slack_users(
         ctx: Context,
         query: Annotated[str, "Name (or partial name) to search for"],
+        format: Annotated[str, "Output format: 'markdown' (default) or 'json'"] = "markdown",
     ) -> str:
         """Look up a Slack user by name.
 
@@ -526,6 +647,18 @@ def register_tools(mcp):
         async def _run() -> str:
             auth, config = _get_deps(ctx)
             query_lower = query.lower()
+
+            def _format_user_json(user: dict, dm_channel_id: str | None = None) -> str:
+                profile = user.get("profile", {})
+                payload = {
+                    "user_id": user.get("id"),
+                    "real_name": profile.get("real_name"),
+                    "display_name": profile.get("display_name"),
+                    "title": profile.get("title"),
+                    "status": f"{profile.get('status_emoji', '')} {profile.get('status_text', '')}".strip(),
+                    "dm_channel_id": dm_channel_id,
+                }
+                return _wrap_untrusted(_json.dumps(payload, indent=2))
 
             try:
                 stars_data = await _slack_call(auth, config, "stars.list", limit="100")
@@ -539,6 +672,8 @@ def register_tools(mcp):
                             name = profile.get("real_name", "")
                             if query_lower in name.lower():
                                 dm_id = ch.get("id") if isinstance(ch, dict) else None
+                                if format == "json":
+                                    return _format_user_json(info.get("user", {}), dm_channel_id=dm_id)
                                 return _wrap_untrusted(_format_user(info.get("user", {}), dm_channel_id=dm_id))
             except SlackAPIError as e:
                 logger.debug("stars.list lookup failed: %s", e)
@@ -555,6 +690,8 @@ def register_tools(mcp):
                         profile = info.get("user", {}).get("profile", {})
                         name = profile.get("real_name", "")
                         if query_lower in name.lower():
+                            if format == "json":
+                                return _format_user_json(info.get("user", {}), dm_channel_id=ch.get("id"))
                             return _wrap_untrusted(_format_user(info.get("user", {}), dm_channel_id=ch.get("id")))
             except SlackAPIError as e:
                 logger.debug("conversations.list DM lookup failed: %s", e)
@@ -569,6 +706,8 @@ def register_tools(mcp):
                     name = member.get("profile", {}).get("real_name", "")
                     display = member.get("profile", {}).get("display_name", "")
                     if query_lower in name.lower() or query_lower in display.lower():
+                        if format == "json":
+                            return _format_user_json(member)
                         return _wrap_untrusted(_format_user(member))
                 cursor = data.get("response_metadata", {}).get("next_cursor")
                 if not cursor:
@@ -578,13 +717,14 @@ def register_tools(mcp):
 
         return await track_tool_call("slack_users", _run())
 
-    @mcp.tool(
+    @_tool("slack_my_starred",
         annotations={"readOnlyHint": True, "openWorldHint": True},
         meta={"anthropic/searchHint": "list starred channels, DMs, and group chats"},
     )
     async def slack_my_starred(
         ctx: Context,
         limit: Annotated[int, "Number of starred items to return (1-100)"] = 50,
+        format: Annotated[str, "Output format: 'markdown' (default) or 'json'"] = "markdown",
     ) -> str:
         """List your starred (saved) items — channels, DMs, group chats, messages.
 
@@ -599,6 +739,7 @@ def register_tools(mcp):
             if not items:
                 return "_No starred items._"
 
+            json_items: list[dict] = []
             parts = [f"## Starred Items ({len(items)})\n"]
 
             for item in items:
@@ -609,7 +750,10 @@ def register_tools(mcp):
                     channel = item.get("channel", "")
                     user = msg.get("user", "unknown")
                     text = msg.get("text", "")[:100]
-                    parts.append(f"- **Message** in {channel} by {user}: {text}")
+                    if format == "json":
+                        json_items.append({"type": item_type, "channel_id": channel, "name": f"{user}: {text}"})
+                    else:
+                        parts.append(f"- **Message** in {channel} by {user}: {text}")
 
                 elif item_type == "im":
                     ch = item.get("channel", {})
@@ -621,37 +765,55 @@ def register_tools(mcp):
                             name = info.get("user", {}).get("profile", {}).get("real_name", user_id)
                         except Exception:
                             name = user_id
-                        parts.append(f"- **DM** with {name} (channel: {ch_id})")
+                        if format == "json":
+                            json_items.append({"type": item_type, "channel_id": ch_id, "name": name})
+                        else:
+                            parts.append(f"- **DM** with {name} (channel: {ch_id})")
 
                 elif item_type == "channel":
                     ch = item.get("channel", {})
                     if isinstance(ch, dict):
                         name = ch.get("name", ch.get("id", ""))
                         ch_id = ch.get("id", "")
-                        parts.append(f"- **Channel** #{name} ({ch_id})")
+                        if format == "json":
+                            json_items.append({"type": item_type, "channel_id": ch_id, "name": name})
+                        else:
+                            parts.append(f"- **Channel** #{name} ({ch_id})")
 
                 elif item_type == "group":
                     ch = item.get("group", {})
                     if isinstance(ch, dict):
                         name = ch.get("name", ch.get("id", ""))
                         ch_id = ch.get("id", "")
-                        parts.append(f"- **Group** {name} ({ch_id})")
+                        if format == "json":
+                            json_items.append({"type": item_type, "channel_id": ch_id, "name": name})
+                        else:
+                            parts.append(f"- **Group** {name} ({ch_id})")
 
                 elif item_type == "mpim":
                     ch = item.get("channel", {})
                     if isinstance(ch, dict):
                         name = ch.get("name", ch.get("id", ""))
                         ch_id = ch.get("id", "")
-                        parts.append(f"- **Group DM** {name} ({ch_id})")
+                        if format == "json":
+                            json_items.append({"type": item_type, "channel_id": ch_id, "name": name})
+                        else:
+                            parts.append(f"- **Group DM** {name} ({ch_id})")
 
                 else:
-                    parts.append(f"- **{item_type}**: {str(item)[:80]}")
+                    if format == "json":
+                        json_items.append({"type": item_type, "channel_id": "", "name": str(item)[:80]})
+                    else:
+                        parts.append(f"- **{item_type}**: {str(item)[:80]}")
+
+            if format == "json":
+                return _wrap_untrusted(_json.dumps({"items": json_items}, indent=2))
 
             return _wrap_untrusted("\n".join(parts))
 
         return await track_tool_call("slack_my_starred", _run())
 
-    @mcp.tool(
+    @_tool("slack_thread",
         annotations={"readOnlyHint": True, "openWorldHint": True},
         meta={"anthropic/searchHint": "read thread replies in a Slack channel"},
     )
@@ -660,6 +822,7 @@ def register_tools(mcp):
         channel: Annotated[str, "Channel ID where the thread lives"],
         thread_ts: Annotated[str, "Timestamp of the parent message (e.g. '1772719559.214009')"],
         limit: Annotated[int, "Max replies to return (1-100)"] = 50,
+        format: Annotated[str, "Output format: 'markdown' (default) or 'json'"] = "markdown",
     ) -> str:
         """Read all replies in a Slack thread.
 
@@ -667,6 +830,7 @@ def register_tools(mcp):
         """
         async def _run() -> str:
             auth, config = _get_deps(ctx)
+            _, usr_cache = _get_caches(ctx)
 
             data = await _slack_call(
                 auth, config, "conversations.replies",
@@ -675,20 +839,29 @@ def register_tools(mcp):
             messages = data.get("messages", [])
 
             user_ids = {m.get("user") for m in messages if m.get("user")}
-            users = await _resolve_user_names(auth, config, user_ids)
+            users = await _resolve_user_names(auth, config, user_ids, cache=usr_cache)
+
+            if format == "json":
+                payload = {
+                    "channel": channel,
+                    "thread_ts": thread_ts,
+                    "messages": _format_messages_json(messages, users),
+                }
+                return _wrap_untrusted(_json.dumps(payload, indent=2))
 
             header = f"## Thread in {channel} ({len(messages)} messages)\n"
             return _wrap_untrusted(header + _format_messages(messages, users))
 
         return await track_tool_call("slack_thread", _run())
 
-    @mcp.tool(
+    @_tool("slack_saved",
         annotations={"readOnlyHint": True, "openWorldHint": True},
         meta={"anthropic/searchHint": "list saved-for-later items in Slack"},
     )
     async def slack_saved(
         ctx: Context,
         limit: Annotated[int, "Number of saved items to return (1-100)"] = 20,
+        format: Annotated[str, "Output format: 'markdown' (default) or 'json'"] = "markdown",
     ) -> str:
         """List your 'Save for later' items in Slack.
 
@@ -705,6 +878,7 @@ def register_tools(mcp):
                 return "_No saved items._"
 
             parts = [f"## Saved for Later ({len(items)} items)\n"]
+            json_items = []
 
             for item in items:
                 channel_id = item.get("item_id", "")
@@ -729,29 +903,51 @@ def register_tools(mcp):
                             except Exception:
                                 user_name = user_id
                             text = msgs[0].get("text", "")[:200]
-                            due_str = ""
-                            if date_due:
-                                due_str = f" | due: {_format_ts_date(date_due)}"
-                            if date_snoozed:
-                                due_str += f" | snoozed until: {_format_ts_date(date_snoozed)}"
-                            parts.append(f"**{user_name}** in {channel_id} ({state}{due_str}):")
-                            parts.append(f"{text}")
-                            parts.append("---")
+                            if format == "json":
+                                json_items.append({
+                                    "channel_id": channel_id,
+                                    "ts": ts,
+                                    "state": state,
+                                    "user_name": user_name,
+                                    "text": text,
+                                    "date_due": date_due,
+                                })
+                            else:
+                                due_str = ""
+                                if date_due:
+                                    due_str = f" | due: {_format_ts_date(date_due)}"
+                                if date_snoozed:
+                                    due_str += f" | snoozed until: {_format_ts_date(date_snoozed)}"
+                                parts.append(f"**{user_name}** in {channel_id} ({state}{due_str}):")
+                                parts.append(f"{text}")
+                                parts.append("---")
                         else:
-                            parts.append(f"- Saved message in {channel_id} (could not fetch)")
-                            parts.append("---")
+                            if format == "json":
+                                json_items.append({"channel_id": channel_id, "ts": ts, "state": state, "user_name": None, "text": None, "date_due": date_due})
+                            else:
+                                parts.append(f"- Saved message in {channel_id} (could not fetch)")
+                                parts.append("---")
                     except Exception:
-                        parts.append(f"- Saved message in {channel_id} (ts: {ts})")
-                        parts.append("---")
+                        if format == "json":
+                            json_items.append({"channel_id": channel_id, "ts": ts, "state": state, "user_name": None, "text": None, "date_due": date_due})
+                        else:
+                            parts.append(f"- Saved message in {channel_id} (ts: {ts})")
+                            parts.append("---")
                 else:
-                    parts.append(f"- {item.get('item_type', 'unknown')}: {channel_id}")
-                    parts.append("---")
+                    if format == "json":
+                        json_items.append({"channel_id": channel_id, "ts": ts, "state": state, "user_name": None, "text": None, "date_due": date_due})
+                    else:
+                        parts.append(f"- {item.get('item_type', 'unknown')}: {channel_id}")
+                        parts.append("---")
+
+            if format == "json":
+                return _wrap_untrusted(_json.dumps({"items": json_items}, indent=2))
 
             return _wrap_untrusted("\n".join(parts))
 
         return await track_tool_call("slack_saved", _run())
 
-    @mcp.tool(
+    @_tool("slack_message_files",
         annotations={"readOnlyHint": True, "openWorldHint": True},
         meta={"anthropic/searchHint": "list files attached to a Slack message"},
     )
@@ -773,7 +969,7 @@ def register_tools(mcp):
             if url:
                 match = re.search(r"archives/([A-Z0-9]+)/p(\d+)", url)
                 if not match:
-                    return f"Could not parse Slack link: {url}"
+                    raise ToolError(f"Could not parse Slack link: {url}")
                 channel_id = match.group(1)
                 raw_ts = match.group(2)
                 msg_ts = raw_ts[:-6] + "." + raw_ts[-6:]
@@ -781,7 +977,7 @@ def register_tools(mcp):
                 channel_id = channel
                 msg_ts = ts
             else:
-                return "Provide either a `url` or both `channel` and `ts`."
+                raise ToolError("Provide either a `url` or both `channel` and `ts`.")
 
             data = await _slack_call(
                 auth, config, "conversations.history",
@@ -812,7 +1008,7 @@ def register_tools(mcp):
 
         return await track_tool_call("slack_message_files", _run())
 
-    @mcp.tool(
+    @_tool("slack_download_file",
         annotations={"readOnlyHint": True, "openWorldHint": True},
         meta={"anthropic/searchHint": "download Slack file attachment to local disk"},
     )
@@ -862,16 +1058,17 @@ def register_tools(mcp):
 
         return await track_tool_call("slack_download_file", _run())
 
-    @mcp.tool(
+    @_tool("slack_batch_history",
         annotations={"readOnlyHint": True, "openWorldHint": True},
         meta={"anthropic/alwaysLoad": True, "anthropic/searchHint": "fetch history for multiple channels in parallel"},
     )
     async def slack_batch_history(
         ctx: Context,
         channels: Annotated[str, "JSON array of channel/DM IDs (e.g. '[\"C06JC8DATN3\",\"D07PM8CGMML\"]')"],
-        oldest: Annotated[str | None, "Only messages after this Unix timestamp (applies to all channels)"] = None,
+        oldest: Annotated[str | None, "Only messages after this time (applies to all channels). Accepts Unix timestamp or human shorthand: 1d, 2w, 3h, 1m (days, weeks, hours, months)"] = None,
         limit_per_channel: Annotated[int, "Max messages per channel (1-100)"] = 15,
         include_threads: Annotated[bool, "If true, fetch and inline thread replies for each threaded message"] = False,
+        format: Annotated[str, "Output format: 'markdown' (default) or 'json'"] = "markdown",
     ) -> str:
         """Fetch history for multiple channels/DMs in one call.
 
@@ -884,15 +1081,17 @@ def register_tools(mcp):
         """
         async def _run() -> str:
             auth, config = _get_deps(ctx)
+            _, usr_cache = _get_caches(ctx)
 
             try:
                 channel_ids = _json.loads(channels)
             except _json.JSONDecodeError:
-                return "Error: `channels` must be a valid JSON array of strings."
+                raise ToolError("`channels` must be a valid JSON array of strings.")
             if not isinstance(channel_ids, list) or not channel_ids:
-                return "No channels requested."
+                raise ToolError("No channels requested.")
 
             limit = _clamp(limit_per_channel)
+            parsed_oldest = _parse_time_limit(oldest)
             sem = asyncio.Semaphore(10)
 
             xoxc, d_cookie = auth.get_credentials()
@@ -902,8 +1101,8 @@ def register_tools(mcp):
                     async def fetch_one(ch_id: str) -> tuple[str, list[dict]]:
                         async with sem:
                             params: dict = {"channel": ch_id, "limit": str(limit)}
-                            if oldest:
-                                params["oldest"] = oldest
+                            if parsed_oldest:
+                                params["oldest"] = parsed_oldest
                             try:
                                 data = await _slack_call_with_client(client, "conversations.history", **params)
                                 return ch_id, data.get("messages", [])
@@ -978,13 +1177,26 @@ def register_tools(mcp):
                             except Exception:
                                 return ch_id, ch_id
 
-                    users = await _resolve_user_names(auth, config, all_user_ids, client=client)
+                    users = await _resolve_user_names(auth, config, all_user_ids, client=client, cache=usr_cache)
 
                     name_lookups = [cid for cid in channel_messages]
                     name_results = await asyncio.gather(*(resolve_dm_name(cid) for cid in name_lookups))
                     channel_names: dict[str, str] = dict(name_results)
 
                     active = len(channel_messages)
+
+                    if format == "json":
+                        payload = {
+                            "channels": {
+                                ch_id: {
+                                    "display": channel_names.get(ch_id, ch_id),
+                                    "messages": _format_messages_json(msgs, users),
+                                }
+                                for ch_id, msgs in channel_messages.items()
+                            }
+                        }
+                        return _wrap_untrusted(_json.dumps(payload, indent=2))
+
                     parts = [f"## Batch History ({len(channel_ids)} channels, {active} with activity)\n"]
 
                     for ch_id in channel_ids:
@@ -1030,6 +1242,288 @@ def register_tools(mcp):
 
         return await track_tool_call("slack_batch_history", _run())
 
+    @_tool("slack_dm_status",
+        annotations={"readOnlyHint": True, "openWorldHint": True},
+        meta={"anthropic/searchHint": "check DM reply status — replied or unanswered"},
+    )
+    async def slack_dm_status(
+        ctx: Context,
+        channels: Annotated[str, "JSON array of DM channel IDs (D...) to check, e.g. '[\"D07PM8CGMML\"]'"],
+    ) -> str:
+        """Check reply status for DM channels — whether you replied or they're unanswered.
+
+        Fetches the latest 2 messages per DM and compares the last sender against
+        the authenticated user. Returns JSON with per-channel status.
+
+        Use this instead of slack_batch_history when you need to know if a DM
+        needs a reply — it fetches without an oldest filter, so it won't miss
+        recent replies in high-traffic conversations.
+        """
+        async def _run() -> str:
+            auth, config = _get_deps(ctx)
+            cb = _get_cb(ctx)
+
+            try:
+                channel_ids = _json.loads(channels)
+            except _json.JSONDecodeError:
+                raise ToolError("`channels` must be a valid JSON array of strings.")
+            if not isinstance(channel_ids, list) or not channel_ids:
+                raise ToolError("No channels requested.")
+
+            xoxc, d_cookie = auth.get_credentials()
+            sem = asyncio.Semaphore(10)
+
+            async with SlackClient(config.base_url, xoxc, d_cookie, cb=cb) as client:
+                auth_data = await _slack_call_with_client(client, "auth.test")
+                my_user_id = auth_data["user_id"]
+
+                async def check_one(ch_id: str) -> dict:
+                    async with sem:
+                        try:
+                            data = await _slack_call_with_client(
+                                client, "conversations.history",
+                                channel=ch_id, limit="2",
+                            )
+                            msgs = data.get("messages", [])
+                            if not msgs:
+                                return {"channel_id": ch_id, "status": "empty"}
+
+                            last = msgs[0]
+                            last_user = last.get("user", "")
+                            last_text = last.get("text", "")[:120]
+                            last_ts = last.get("ts", "")
+
+                            user_name = last_user
+                            try:
+                                info = await _slack_call_with_client(
+                                    client, "users.info", user=last_user,
+                                )
+                                user_name = (
+                                    info.get("user", {})
+                                    .get("profile", {})
+                                    .get("real_name", last_user)
+                                )
+                            except Exception:
+                                pass
+
+                            status = "replied" if last_user == my_user_id else "unanswered"
+
+                            return {
+                                "channel_id": ch_id,
+                                "status": status,
+                                "last_message_from": user_name,
+                                "last_message_from_id": last_user,
+                                "ts": last_ts,
+                                "preview": last_text,
+                            }
+                        except Exception as e:
+                            return {"channel_id": ch_id, "status": "error", "error": str(e)}
+
+                results = await asyncio.gather(*(check_one(cid) for cid in channel_ids))
+
+            return _wrap_untrusted(_json.dumps(list(results), indent=2))
+
+        return await track_tool_call("slack_dm_status", _run())
+
+    @_tool("slack_unreads",
+        annotations={"readOnlyHint": True, "openWorldHint": True},
+        meta={"anthropic/searchHint": "list channels and DMs with unread messages"},
+    )
+    async def slack_unreads(
+        ctx: Context,
+        types: Annotated[str, "Channel types: 'im', 'mpim', 'public_channel', 'private_channel' (comma-separated)"] = "im,mpim",
+        limit: Annotated[int, "Max channels to return (1-50)"] = 20,
+    ) -> str:
+        """List channels with unread messages, prioritized by type (DMs first).
+
+        Calls users.conversations to find channels with unread_count > 0,
+        then fetches the latest message per channel. Returns JSON sorted by
+        priority: im > mpim > private_channel > public_channel.
+        """
+        async def _run() -> str:
+            auth, config = _get_deps(ctx)
+            cb = _get_cb(ctx)
+
+            xoxc, d_cookie = auth.get_credentials()
+            sem = asyncio.Semaphore(10)
+            type_priority = {"im": 0, "mpim": 1, "private_channel": 2, "public_channel": 3}
+
+            async with SlackClient(config.base_url, xoxc, d_cookie, cb=cb) as client:
+                data = await _slack_call_with_client(
+                    client, "users.conversations",
+                    types=types, exclude_archived="true", limit="200",
+                )
+                channels = data.get("channels", [])
+                unread = [
+                    ch for ch in channels
+                    if ch.get("unread_count", 0) > 0
+                ]
+
+                if not unread:
+                    return _wrap_untrusted(_json.dumps({"channels": [], "total_unread": 0}, indent=2))
+
+                unread.sort(key=lambda ch: (
+                    type_priority.get(
+                        "im" if ch.get("is_im") else
+                        "mpim" if ch.get("is_mpim") else
+                        "private_channel" if ch.get("is_private") else
+                        "public_channel",
+                        9,
+                    ),
+                    -(ch.get("unread_count", 0)),
+                ))
+
+                capped = unread[:_clamp(limit, 1, 50)]
+
+                async def fetch_latest(ch: dict) -> dict:
+                    ch_id = ch.get("id", "")
+                    ch_type = (
+                        "im" if ch.get("is_im") else
+                        "mpim" if ch.get("is_mpim") else
+                        "private_channel" if ch.get("is_private") else
+                        "public_channel"
+                    )
+                    ch_name = ch.get("name", ch_id)
+                    unread_count = ch.get("unread_count", 0)
+
+                    entry: dict = {
+                        "channel_id": ch_id,
+                        "type": ch_type,
+                        "name": ch_name,
+                        "unread_count": unread_count,
+                    }
+
+                    async with sem:
+                        try:
+                            hist = await _slack_call_with_client(
+                                client, "conversations.history",
+                                channel=ch_id, limit="1",
+                            )
+                            msgs = hist.get("messages", [])
+                            if msgs:
+                                msg = msgs[0]
+                                user_id = msg.get("user", "")
+                                user_name = user_id
+                                try:
+                                    info = await _slack_call_with_client(
+                                        client, "users.info", user=user_id,
+                                    )
+                                    user_name = (
+                                        info.get("user", {})
+                                        .get("profile", {})
+                                        .get("real_name", user_id)
+                                    )
+                                except Exception:
+                                    pass
+                                entry["latest_message"] = {
+                                    "user_id": user_id,
+                                    "user_name": user_name,
+                                    "text": msg.get("text", "")[:120],
+                                    "ts": msg.get("ts", ""),
+                                }
+                        except Exception as e:
+                            entry["error"] = str(e)
+
+                    return entry
+
+                results = await asyncio.gather(*(fetch_latest(ch) for ch in capped))
+
+            total = sum(ch.get("unread_count", 0) for ch in unread)
+            payload = {"channels": list(results), "total_unread": total}
+            return _wrap_untrusted(_json.dumps(payload, indent=2))
+
+        return await track_tool_call("slack_unreads", _run())
+
+    @_tool("slack_mark_read",
+        annotations={"destructiveHint": True, "openWorldHint": True},
+        meta={"anthropic/searchHint": "mark channel or DM as read"},
+    )
+    async def slack_mark_read(
+        ctx: Context,
+        channel: Annotated[str, "Channel or DM ID to mark as read"],
+        ts: Annotated[str, "Timestamp of the last read message"],
+    ) -> str:
+        """Mark a channel or DM as read up to the given timestamp.
+
+        Calls conversations.mark to set the read cursor. Disabled by default —
+        set SLACK_MCP_MARK_READ_TOOL=true to enable.
+        """
+        async def _run() -> str:
+            auth, config = _get_deps(ctx)
+            if not config.mark_read_tool:
+                raise ToolError(
+                    "slack_mark_read is disabled. "
+                    "Set SLACK_MCP_MARK_READ_TOOL=true to enable."
+                )
+            await _slack_call(
+                auth, config, "conversations.mark",
+                channel=channel, ts=ts,
+                _cb=_get_cb(ctx),
+            )
+            return f"Marked {channel} as read up to {ts}."
+
+        return await track_tool_call("slack_mark_read", _run())
+
+    @_tool("slack_add_reaction",
+        annotations={"destructiveHint": True, "openWorldHint": True},
+        meta={"anthropic/searchHint": "add emoji reaction to a Slack message"},
+    )
+    async def slack_add_reaction(
+        ctx: Context,
+        channel: Annotated[str, "Channel ID where the message lives"],
+        timestamp: Annotated[str, "Timestamp of the message to react to"],
+        name: Annotated[str, "Emoji name without colons (e.g. 'thumbsup', 'eyes', 'white_check_mark')"],
+    ) -> str:
+        """Add an emoji reaction to a message.
+
+        Disabled by default — set SLACK_MCP_REACTION_TOOLS=true to enable.
+        """
+        async def _run() -> str:
+            auth, config = _get_deps(ctx)
+            if not config.reaction_tools:
+                raise ToolError(
+                    "Reaction tools are disabled. "
+                    "Set SLACK_MCP_REACTION_TOOLS=true to enable."
+                )
+            await _slack_call(
+                auth, config, "reactions.add",
+                channel=channel, timestamp=timestamp, name=name,
+                _cb=_get_cb(ctx),
+            )
+            return f"Added :{name}: to message {channel}/{timestamp}."
+
+        return await track_tool_call("slack_add_reaction", _run())
+
+    @_tool("slack_remove_reaction",
+        annotations={"destructiveHint": True, "openWorldHint": True},
+        meta={"anthropic/searchHint": "remove emoji reaction from a Slack message"},
+    )
+    async def slack_remove_reaction(
+        ctx: Context,
+        channel: Annotated[str, "Channel ID where the message lives"],
+        timestamp: Annotated[str, "Timestamp of the message to remove reaction from"],
+        name: Annotated[str, "Emoji name without colons (e.g. 'thumbsup', 'eyes')"],
+    ) -> str:
+        """Remove an emoji reaction from a message.
+
+        Disabled by default — set SLACK_MCP_REACTION_TOOLS=true to enable.
+        """
+        async def _run() -> str:
+            auth, config = _get_deps(ctx)
+            if not config.reaction_tools:
+                raise ToolError(
+                    "Reaction tools are disabled. "
+                    "Set SLACK_MCP_REACTION_TOOLS=true to enable."
+                )
+            await _slack_call(
+                auth, config, "reactions.remove",
+                channel=channel, timestamp=timestamp, name=name,
+                _cb=_get_cb(ctx),
+            )
+            return f"Removed :{name}: from message {channel}/{timestamp}."
+
+        return await track_tool_call("slack_remove_reaction", _run())
+
 
 # --- Helpers ---
 
@@ -1046,7 +1540,10 @@ async def _resolve_user_to_dm(auth: TokenManager, config: SlackConfig, user_id: 
     return channel["id"], f"DM with {name}"
 
 
-async def _resolve_channel_name(auth: TokenManager, config: SlackConfig, name: str) -> tuple[str, str]:
+async def _resolve_channel_name(
+    auth: TokenManager, config: SlackConfig, name: str,
+    cache: ChannelCache | None = None,
+) -> tuple[str, str]:
     """Resolve a channel name to (channel_id, display_name).
 
     Uses search.messages as a fast single-call lookup instead of paginating
@@ -1054,6 +1551,11 @@ async def _resolve_channel_name(auth: TokenManager, config: SlackConfig, name: s
     Falls back to one page of conversations.list if search returns nothing.
     """
     name_clean = name.lstrip("#")
+
+    if cache:
+        cached = cache.get(name_clean)
+        if cached:
+            return cached, name_clean
 
     # Strategy 1: Use search to find channel ID (single API call)
     try:
@@ -1066,6 +1568,8 @@ async def _resolve_channel_name(auth: TokenManager, config: SlackConfig, name: s
             ch = matches[0].get("channel", {})
             ch_id = ch.get("id")
             if ch_id:
+                if cache:
+                    cache.update({name_clean: ch_id})
                 return ch_id, name_clean
     except SlackAPIError as e:
         logger.debug("search-based channel lookup failed: %s", e)
@@ -1078,6 +1582,8 @@ async def _resolve_channel_name(auth: TokenManager, config: SlackConfig, name: s
         )
         for ch in data.get("channels", []):
             if ch.get("name") == name_clean:
+                if cache:
+                    cache.update({name_clean: ch["id"]})
                 return ch["id"], name_clean
 
     raise SlackAPIError(f"Channel '{name}' not found", "conversations.list")
