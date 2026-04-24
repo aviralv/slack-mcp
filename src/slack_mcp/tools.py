@@ -459,13 +459,14 @@ def register_tools(mcp, config: SlackConfig | None = None):
         """
         async def _run() -> str:
             auth, config = _get_deps(ctx)
+            ch_cache, usr_cache = _get_caches(ctx)
 
             channel_id = channel
             channel_display = channel
             if channel.startswith("U"):
                 channel_id, channel_display = await _resolve_user_to_dm(auth, config, channel)
             elif not channel.startswith(("C", "D", "G")):
-                channel_id, channel_display = await _resolve_channel_name(auth, config, channel)
+                channel_id, channel_display = await _resolve_channel_name(auth, config, channel, cache=ch_cache)
 
             params = {"channel": channel_id, "limit": str(_clamp(limit))}
             parsed_oldest = _parse_time_limit(oldest)
@@ -479,7 +480,7 @@ def register_tools(mcp, config: SlackConfig | None = None):
             messages = data.get("messages", [])
 
             user_ids = {m.get("user") for m in messages if m.get("user")}
-            users = await _resolve_user_names(auth, config, user_ids)
+            users = await _resolve_user_names(auth, config, user_ids, cache=usr_cache)
 
             if format == "json":
                 return _wrap_untrusted(_json.dumps({
@@ -510,12 +511,13 @@ def register_tools(mcp, config: SlackConfig | None = None):
         """
         async def _run() -> str:
             auth, config = _get_deps(ctx)
+            ch_cache, _ = _get_caches(ctx)
 
             channel_id = channel
             if channel.startswith("U"):
                 channel_id, _ = await _resolve_user_to_dm(auth, config, channel)
             elif not channel.startswith(("C", "D", "G")):
-                channel_id, _ = await _resolve_channel_name(auth, config, channel)
+                channel_id, _ = await _resolve_channel_name(auth, config, channel, cache=ch_cache)
 
             params = {"channel": channel_id, "text": text}
             if thread_ts:
@@ -569,6 +571,7 @@ def register_tools(mcp, config: SlackConfig | None = None):
         """
         async def _run() -> str:
             auth, config = _get_deps(ctx)
+            _, usr_cache = _get_caches(ctx)
 
             match = re.search(r"archives/([A-Z0-9]+)/p(\d+)", url)
             if not match:
@@ -600,7 +603,7 @@ def register_tools(mcp, config: SlackConfig | None = None):
                 thread_messages = thread_data.get("messages", [])
                 user_ids.update(m.get("user") for m in thread_messages if m.get("user"))
 
-            users = await _resolve_user_names(auth, config, user_ids)
+            users = await _resolve_user_names(auth, config, user_ids, cache=usr_cache)
 
             if format == "json":
                 user_id = msg.get("user", "unknown")
@@ -827,6 +830,7 @@ def register_tools(mcp, config: SlackConfig | None = None):
         """
         async def _run() -> str:
             auth, config = _get_deps(ctx)
+            _, usr_cache = _get_caches(ctx)
 
             data = await _slack_call(
                 auth, config, "conversations.replies",
@@ -835,7 +839,7 @@ def register_tools(mcp, config: SlackConfig | None = None):
             messages = data.get("messages", [])
 
             user_ids = {m.get("user") for m in messages if m.get("user")}
-            users = await _resolve_user_names(auth, config, user_ids)
+            users = await _resolve_user_names(auth, config, user_ids, cache=usr_cache)
 
             if format == "json":
                 payload = {
@@ -1061,7 +1065,7 @@ def register_tools(mcp, config: SlackConfig | None = None):
     async def slack_batch_history(
         ctx: Context,
         channels: Annotated[str, "JSON array of channel/DM IDs (e.g. '[\"C06JC8DATN3\",\"D07PM8CGMML\"]')"],
-        oldest: Annotated[str | None, "Only messages after this time (applies to all channels). Accepts Unix timestamp or human shorthand: 1d, 2w, 3h, 1m"] = None,
+        oldest: Annotated[str | None, "Only messages after this time (applies to all channels). Accepts Unix timestamp or human shorthand: 1d, 2w, 3h, 1m (days, weeks, hours, months)"] = None,
         limit_per_channel: Annotated[int, "Max messages per channel (1-100)"] = 15,
         include_threads: Annotated[bool, "If true, fetch and inline thread replies for each threaded message"] = False,
         format: Annotated[str, "Output format: 'markdown' (default) or 'json'"] = "markdown",
@@ -1077,6 +1081,7 @@ def register_tools(mcp, config: SlackConfig | None = None):
         """
         async def _run() -> str:
             auth, config = _get_deps(ctx)
+            _, usr_cache = _get_caches(ctx)
 
             try:
                 channel_ids = _json.loads(channels)
@@ -1172,7 +1177,7 @@ def register_tools(mcp, config: SlackConfig | None = None):
                             except Exception:
                                 return ch_id, ch_id
 
-                    users = await _resolve_user_names(auth, config, all_user_ids, client=client)
+                    users = await _resolve_user_names(auth, config, all_user_ids, client=client, cache=usr_cache)
 
                     name_lookups = [cid for cid in channel_messages]
                     name_results = await asyncio.gather(*(resolve_dm_name(cid) for cid in name_lookups))
