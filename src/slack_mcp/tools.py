@@ -1173,6 +1173,89 @@ def register_tools(mcp):
 
         return await track_tool_call("slack_batch_history", _run())
 
+    @mcp.tool(
+        annotations={"readOnlyHint": True, "openWorldHint": True},
+        meta={"anthropic/searchHint": "check DM reply status — replied or unanswered"},
+    )
+    async def slack_dm_status(
+        ctx: Context,
+        channels: Annotated[str, "JSON array of DM channel IDs (D...) to check, e.g. '[\"D07PM8CGMML\"]'"],
+    ) -> str:
+        """Check reply status for DM channels — whether you replied or they're unanswered.
+
+        Fetches the latest 2 messages per DM and compares the last sender against
+        the authenticated user. Returns JSON with per-channel status.
+
+        Use this instead of slack_batch_history when you need to know if a DM
+        needs a reply — it fetches without an oldest filter, so it won't miss
+        recent replies in high-traffic conversations.
+        """
+        async def _run() -> str:
+            auth, config = _get_deps(ctx)
+            cb = _get_cb(ctx)
+
+            try:
+                channel_ids = _json.loads(channels)
+            except _json.JSONDecodeError:
+                raise ToolError("`channels` must be a valid JSON array of strings.")
+            if not isinstance(channel_ids, list) or not channel_ids:
+                raise ToolError("No channels requested.")
+
+            xoxc, d_cookie = auth.get_credentials()
+            sem = asyncio.Semaphore(10)
+
+            async with SlackClient(config.base_url, xoxc, d_cookie, cb=cb) as client:
+                auth_data = await _slack_call_with_client(client, "auth.test")
+                my_user_id = auth_data["user_id"]
+
+                async def check_one(ch_id: str) -> dict:
+                    async with sem:
+                        try:
+                            data = await _slack_call_with_client(
+                                client, "conversations.history",
+                                channel=ch_id, limit="2",
+                            )
+                            msgs = data.get("messages", [])
+                            if not msgs:
+                                return {"channel_id": ch_id, "status": "empty"}
+
+                            last = msgs[0]
+                            last_user = last.get("user", "")
+                            last_text = last.get("text", "")[:120]
+                            last_ts = last.get("ts", "")
+
+                            user_name = last_user
+                            try:
+                                info = await _slack_call_with_client(
+                                    client, "users.info", user=last_user,
+                                )
+                                user_name = (
+                                    info.get("user", {})
+                                    .get("profile", {})
+                                    .get("real_name", last_user)
+                                )
+                            except Exception:
+                                pass
+
+                            status = "replied" if last_user == my_user_id else "unanswered"
+
+                            return {
+                                "channel_id": ch_id,
+                                "status": status,
+                                "last_message_from": user_name,
+                                "last_message_from_id": last_user,
+                                "ts": last_ts,
+                                "preview": last_text,
+                            }
+                        except Exception as e:
+                            return {"channel_id": ch_id, "status": "error", "error": str(e)}
+
+                results = await asyncio.gather(*(check_one(cid) for cid in channel_ids))
+
+            return _wrap_untrusted(_json.dumps(list(results), indent=2))
+
+        return await track_tool_call("slack_dm_status", _run())
+
 
 # --- Helpers ---
 
