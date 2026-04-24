@@ -33,3 +33,7 @@ class SlackConfig(BaseSettings):
         default=60.0,
         description="Circuit breaker: seconds before transitioning OPEN → HALF_OPEN",
     )
+    mark_read_tool: bool = Field(
+        default=False,
+        description="Enable the slack_mark_read tool (disabled by default)",
+    )

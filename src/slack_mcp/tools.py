@@ -1256,6 +1256,145 @@ def register_tools(mcp):
 
         return await track_tool_call("slack_dm_status", _run())
 
+    @mcp.tool(
+        annotations={"readOnlyHint": True, "openWorldHint": True},
+        meta={"anthropic/searchHint": "list channels and DMs with unread messages"},
+    )
+    async def slack_unreads(
+        ctx: Context,
+        types: Annotated[str, "Channel types: 'im', 'mpim', 'public_channel', 'private_channel' (comma-separated)"] = "im,mpim",
+        limit: Annotated[int, "Max channels to return (1-50)"] = 20,
+    ) -> str:
+        """List channels with unread messages, prioritized by type (DMs first).
+
+        Calls users.conversations to find channels with unread_count > 0,
+        then fetches the latest message per channel. Returns JSON sorted by
+        priority: im > mpim > private_channel > public_channel.
+        """
+        async def _run() -> str:
+            auth, config = _get_deps(ctx)
+            cb = _get_cb(ctx)
+
+            xoxc, d_cookie = auth.get_credentials()
+            sem = asyncio.Semaphore(10)
+            type_priority = {"im": 0, "mpim": 1, "private_channel": 2, "public_channel": 3}
+
+            async with SlackClient(config.base_url, xoxc, d_cookie, cb=cb) as client:
+                data = await _slack_call_with_client(
+                    client, "users.conversations",
+                    types=types, exclude_archived="true", limit="200",
+                )
+                channels = data.get("channels", [])
+                unread = [
+                    ch for ch in channels
+                    if ch.get("unread_count", 0) > 0
+                ]
+
+                if not unread:
+                    return _wrap_untrusted(_json.dumps({"channels": [], "total_unread": 0}, indent=2))
+
+                unread.sort(key=lambda ch: (
+                    type_priority.get(
+                        "im" if ch.get("is_im") else
+                        "mpim" if ch.get("is_mpim") else
+                        "private_channel" if ch.get("is_private") else
+                        "public_channel",
+                        9,
+                    ),
+                    -(ch.get("unread_count", 0)),
+                ))
+
+                capped = unread[:_clamp(limit, 1, 50)]
+
+                async def fetch_latest(ch: dict) -> dict:
+                    ch_id = ch.get("id", "")
+                    ch_type = (
+                        "im" if ch.get("is_im") else
+                        "mpim" if ch.get("is_mpim") else
+                        "private_channel" if ch.get("is_private") else
+                        "public_channel"
+                    )
+                    ch_name = ch.get("name", ch_id)
+                    unread_count = ch.get("unread_count", 0)
+
+                    entry: dict = {
+                        "channel_id": ch_id,
+                        "type": ch_type,
+                        "name": ch_name,
+                        "unread_count": unread_count,
+                    }
+
+                    async with sem:
+                        try:
+                            hist = await _slack_call_with_client(
+                                client, "conversations.history",
+                                channel=ch_id, limit="1",
+                            )
+                            msgs = hist.get("messages", [])
+                            if msgs:
+                                msg = msgs[0]
+                                user_id = msg.get("user", "")
+                                user_name = user_id
+                                try:
+                                    info = await _slack_call_with_client(
+                                        client, "users.info", user=user_id,
+                                    )
+                                    user_name = (
+                                        info.get("user", {})
+                                        .get("profile", {})
+                                        .get("real_name", user_id)
+                                    )
+                                except Exception:
+                                    pass
+                                entry["latest_message"] = {
+                                    "user_id": user_id,
+                                    "user_name": user_name,
+                                    "text": msg.get("text", "")[:120],
+                                    "ts": msg.get("ts", ""),
+                                }
+                        except Exception as e:
+                            entry["error"] = str(e)
+
+                    return entry
+
+                results = await asyncio.gather(*(fetch_latest(ch) for ch in capped))
+
+            total = sum(ch.get("unread_count", 0) for ch in unread)
+            payload = {"channels": list(results), "total_unread": total}
+            return _wrap_untrusted(_json.dumps(payload, indent=2))
+
+        return await track_tool_call("slack_unreads", _run())
+
+    @mcp.tool(
+        annotations={"destructiveHint": True, "openWorldHint": True},
+        meta={"anthropic/searchHint": "mark channel or DM as read"},
+    )
+    async def slack_mark_read(
+        ctx: Context,
+        channel: Annotated[str, "Channel or DM ID to mark as read"],
+        ts: Annotated[str, "Timestamp of the last read message"],
+    ) -> str:
+        """Mark a channel or DM as read up to the given timestamp.
+
+        Calls conversations.mark to set the read cursor. Disabled by default —
+        set SLACK_MCP_MARK_READ_TOOL=true to enable.
+        """
+        async def _run() -> str:
+            auth, config = _get_deps(ctx)
+            if not config.mark_read_tool:
+                raise ToolError(
+                    "slack_mark_read is disabled. "
+                    "Set SLACK_MCP_MARK_READ_TOOL=true to enable."
+                )
+            await _slack_call(
+                auth, config, "conversations.mark",
+                channel=channel, ts=ts,
+                _cb=_get_cb(ctx),
+            )
+            return f"Marked {channel} as read up to {ts}."
+
+        return await track_tool_call("slack_mark_read", _run())
+
 
 # --- Helpers ---
 
