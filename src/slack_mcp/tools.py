@@ -342,10 +342,22 @@ async def _resolve_user_names(
     return names
 
 
-def register_tools(mcp):
+def register_tools(mcp, config: SlackConfig | None = None):
     """Register all Slack tools on the FastMCP instance."""
 
-    @mcp.tool(
+    _enabled: set[str] | None = None
+    if config and config.enabled_tools:
+        _enabled = {t.strip() for t in config.enabled_tools.split(",") if t.strip()}
+
+    def _tool(name: str, **kwargs):
+        """Return @mcp.tool(...) or a no-op decorator based on ENABLED_TOOLS."""
+        if _enabled is not None and name not in _enabled:
+            def _skip(fn):
+                return fn
+            return _skip
+        return mcp.tool(**kwargs)
+
+    @_tool("slack_search",
         annotations={"readOnlyHint": True, "openWorldHint": True},
         meta={"anthropic/alwaysLoad": True, "anthropic/searchHint": "search Slack messages and files by query"},
     )
@@ -428,7 +440,7 @@ def register_tools(mcp):
 
         return await track_tool_call("slack_search", _run())
 
-    @mcp.tool(
+    @_tool("slack_channel_history",
         annotations={"readOnlyHint": True, "openWorldHint": True},
         meta={"anthropic/alwaysLoad": True, "anthropic/searchHint": "read channel or DM message history"},
     )
@@ -481,7 +493,7 @@ def register_tools(mcp):
 
         return await track_tool_call("slack_channel_history", _run())
 
-    @mcp.tool(
+    @_tool("slack_send_message",
         annotations={"destructiveHint": True},
         meta={"anthropic/alwaysLoad": True, "anthropic/searchHint": "send message to Slack channel or DM"},
     )
@@ -515,7 +527,7 @@ def register_tools(mcp):
 
         return await track_tool_call("slack_send_message", _run())
 
-    @mcp.tool(
+    @_tool("slack_update_message",
         annotations={"destructiveHint": True},
         meta={"anthropic/searchHint": "update or edit an existing Slack message"},
     )
@@ -541,7 +553,7 @@ def register_tools(mcp):
 
         return await track_tool_call("slack_update_message", _run())
 
-    @mcp.tool(
+    @_tool("slack_resolve_link",
         annotations={"readOnlyHint": True, "openWorldHint": True},
         meta={"anthropic/searchHint": "parse Slack permalink URL into message and thread"},
     )
@@ -615,7 +627,7 @@ def register_tools(mcp):
 
         return await track_tool_call("slack_resolve_link", _run())
 
-    @mcp.tool(
+    @_tool("slack_users",
         annotations={"readOnlyHint": True, "openWorldHint": True},
         meta={"anthropic/searchHint": "look up Slack user by name"},
     )
@@ -702,7 +714,7 @@ def register_tools(mcp):
 
         return await track_tool_call("slack_users", _run())
 
-    @mcp.tool(
+    @_tool("slack_my_starred",
         annotations={"readOnlyHint": True, "openWorldHint": True},
         meta={"anthropic/searchHint": "list starred channels, DMs, and group chats"},
     )
@@ -798,7 +810,7 @@ def register_tools(mcp):
 
         return await track_tool_call("slack_my_starred", _run())
 
-    @mcp.tool(
+    @_tool("slack_thread",
         annotations={"readOnlyHint": True, "openWorldHint": True},
         meta={"anthropic/searchHint": "read thread replies in a Slack channel"},
     )
@@ -838,7 +850,7 @@ def register_tools(mcp):
 
         return await track_tool_call("slack_thread", _run())
 
-    @mcp.tool(
+    @_tool("slack_saved",
         annotations={"readOnlyHint": True, "openWorldHint": True},
         meta={"anthropic/searchHint": "list saved-for-later items in Slack"},
     )
@@ -931,7 +943,7 @@ def register_tools(mcp):
 
         return await track_tool_call("slack_saved", _run())
 
-    @mcp.tool(
+    @_tool("slack_message_files",
         annotations={"readOnlyHint": True, "openWorldHint": True},
         meta={"anthropic/searchHint": "list files attached to a Slack message"},
     )
@@ -992,7 +1004,7 @@ def register_tools(mcp):
 
         return await track_tool_call("slack_message_files", _run())
 
-    @mcp.tool(
+    @_tool("slack_download_file",
         annotations={"readOnlyHint": True, "openWorldHint": True},
         meta={"anthropic/searchHint": "download Slack file attachment to local disk"},
     )
@@ -1042,7 +1054,7 @@ def register_tools(mcp):
 
         return await track_tool_call("slack_download_file", _run())
 
-    @mcp.tool(
+    @_tool("slack_batch_history",
         annotations={"readOnlyHint": True, "openWorldHint": True},
         meta={"anthropic/alwaysLoad": True, "anthropic/searchHint": "fetch history for multiple channels in parallel"},
     )
@@ -1225,7 +1237,7 @@ def register_tools(mcp):
 
         return await track_tool_call("slack_batch_history", _run())
 
-    @mcp.tool(
+    @_tool("slack_dm_status",
         annotations={"readOnlyHint": True, "openWorldHint": True},
         meta={"anthropic/searchHint": "check DM reply status — replied or unanswered"},
     )
@@ -1308,7 +1320,7 @@ def register_tools(mcp):
 
         return await track_tool_call("slack_dm_status", _run())
 
-    @mcp.tool(
+    @_tool("slack_unreads",
         annotations={"readOnlyHint": True, "openWorldHint": True},
         meta={"anthropic/searchHint": "list channels and DMs with unread messages"},
     )
@@ -1417,7 +1429,7 @@ def register_tools(mcp):
 
         return await track_tool_call("slack_unreads", _run())
 
-    @mcp.tool(
+    @_tool("slack_mark_read",
         annotations={"destructiveHint": True, "openWorldHint": True},
         meta={"anthropic/searchHint": "mark channel or DM as read"},
     )
@@ -1446,6 +1458,66 @@ def register_tools(mcp):
             return f"Marked {channel} as read up to {ts}."
 
         return await track_tool_call("slack_mark_read", _run())
+
+    @_tool("slack_add_reaction",
+        annotations={"destructiveHint": True, "openWorldHint": True},
+        meta={"anthropic/searchHint": "add emoji reaction to a Slack message"},
+    )
+    async def slack_add_reaction(
+        ctx: Context,
+        channel: Annotated[str, "Channel ID where the message lives"],
+        timestamp: Annotated[str, "Timestamp of the message to react to"],
+        name: Annotated[str, "Emoji name without colons (e.g. 'thumbsup', 'eyes', 'white_check_mark')"],
+    ) -> str:
+        """Add an emoji reaction to a message.
+
+        Disabled by default — set SLACK_MCP_REACTION_TOOLS=true to enable.
+        """
+        async def _run() -> str:
+            auth, config = _get_deps(ctx)
+            if not config.reaction_tools:
+                raise ToolError(
+                    "Reaction tools are disabled. "
+                    "Set SLACK_MCP_REACTION_TOOLS=true to enable."
+                )
+            await _slack_call(
+                auth, config, "reactions.add",
+                channel=channel, timestamp=timestamp, name=name,
+                _cb=_get_cb(ctx),
+            )
+            return f"Added :{name}: to message {channel}/{timestamp}."
+
+        return await track_tool_call("slack_add_reaction", _run())
+
+    @_tool("slack_remove_reaction",
+        annotations={"destructiveHint": True, "openWorldHint": True},
+        meta={"anthropic/searchHint": "remove emoji reaction from a Slack message"},
+    )
+    async def slack_remove_reaction(
+        ctx: Context,
+        channel: Annotated[str, "Channel ID where the message lives"],
+        timestamp: Annotated[str, "Timestamp of the message to remove reaction from"],
+        name: Annotated[str, "Emoji name without colons (e.g. 'thumbsup', 'eyes')"],
+    ) -> str:
+        """Remove an emoji reaction from a message.
+
+        Disabled by default — set SLACK_MCP_REACTION_TOOLS=true to enable.
+        """
+        async def _run() -> str:
+            auth, config = _get_deps(ctx)
+            if not config.reaction_tools:
+                raise ToolError(
+                    "Reaction tools are disabled. "
+                    "Set SLACK_MCP_REACTION_TOOLS=true to enable."
+                )
+            await _slack_call(
+                auth, config, "reactions.remove",
+                channel=channel, timestamp=timestamp, name=name,
+                _cb=_get_cb(ctx),
+            )
+            return f"Removed :{name}: from message {channel}/{timestamp}."
+
+        return await track_tool_call("slack_remove_reaction", _run())
 
 
 # --- Helpers ---

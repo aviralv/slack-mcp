@@ -37,3 +37,11 @@ class SlackConfig(BaseSettings):
         default=False,
         description="Enable the slack_mark_read tool (disabled by default)",
     )
+    reaction_tools: bool = Field(
+        default=False,
+        description="Enable slack_add_reaction and slack_remove_reaction (disabled by default)",
+    )
+    enabled_tools: str | None = Field(
+        default=None,
+        description="Comma-separated list of tool names to register. None = all tools.",
+    )

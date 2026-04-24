@@ -21,7 +21,11 @@ packages = ["src/slack_mcp"]
 [dependency-groups]
 dev = [
     "pytest>=9.0.3",
+    "pytest-asyncio>=0.23.0",
 ]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
 
 [project.scripts]
 slack-mcp = "slack_mcp.server:main"
