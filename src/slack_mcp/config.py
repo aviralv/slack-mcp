@@ -25,3 +25,11 @@ class SlackConfig(BaseSettings):
         default="https://slack.com/api",
         description="Slack API base URL",
     )
+    cb_failure_threshold: int = Field(
+        default=5,
+        description="Circuit breaker: consecutive 5xx failures before opening",
+    )
+    cb_recovery_timeout: float = Field(
+        default=60.0,
+        description="Circuit breaker: seconds before transitioning OPEN → HALF_OPEN",
+    )

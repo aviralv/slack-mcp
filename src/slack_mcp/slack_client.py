@@ -1,8 +1,13 @@
 """Async HTTP client for the Slack API."""
 
-from typing import Any
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
 
 import httpx
+
+if TYPE_CHECKING:
+    from slack_mcp.resilience import CircuitBreaker
 
 
 class SlackAPIError(Exception):
@@ -20,10 +25,17 @@ class SlackClient:
     Sends xoxc token as Bearer header and d cookie on every request.
     """
 
-    def __init__(self, base_url: str, xoxc_token: str, d_cookie: str):
+    def __init__(
+        self,
+        base_url: str,
+        xoxc_token: str,
+        d_cookie: str,
+        cb: CircuitBreaker | None = None,
+    ):
         self._base_url = base_url.rstrip("/")
         self._xoxc_token = xoxc_token
         self._d_cookie = d_cookie
+        self._cb = cb
         self._client: httpx.AsyncClient | None = None
 
     async def __aenter__(self) -> "SlackClient":
@@ -42,6 +54,12 @@ class SlackClient:
 
     async def api_call(self, method: str, **kwargs: Any) -> dict:
         """POST to a Slack API method. Raises SlackAPIError on ok=false."""
+        if self._cb is not None:
+            return await self._cb.call(lambda: self._raw_api_call(method, **kwargs))
+        return await self._raw_api_call(method, **kwargs)
+
+    async def _raw_api_call(self, method: str, **kwargs: Any) -> dict:
+        """Execute the actual HTTP POST. Separated for circuit breaker wrapping."""
         url = f"{self._base_url}/{method}"
         response = await self._client.post(url, data=kwargs)
         response.raise_for_status()

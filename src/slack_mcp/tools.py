@@ -12,10 +12,12 @@ from typing import Annotated
 logger = logging.getLogger(__name__)
 
 from fastmcp import Context
+from fastmcp.exceptions import ToolError
 
 from slack_mcp.auth import AuthenticationError, TokenManager
 from slack_mcp.config import SlackConfig
 from slack_mcp.observability import track_tool_call
+from slack_mcp.resilience import CircuitBreaker, CircuitOpenError
 from slack_mcp.slack_client import SlackAPIError, SlackClient
 
 
@@ -24,15 +26,26 @@ def _get_deps(ctx: Context) -> tuple[TokenManager, SlackConfig]:
     return lc["auth"], lc["config"]
 
 
-async def _slack_call(auth: TokenManager, config: SlackConfig, method: str, **kwargs) -> dict:
-    """Execute a Slack API call with automatic re-auth on invalid_auth."""
+def _get_cb(ctx: Context) -> CircuitBreaker:
+    return ctx.request_context.lifespan_context["cb"]
+
+
+async def _slack_call(
+    auth: TokenManager, config: SlackConfig, method: str, **kwargs,
+) -> dict:
+    """Execute a Slack API call with automatic re-auth on invalid_auth.
+
+    Pass _cb via kwargs to enable circuit breaker (popped before API call).
+    """
+    cb = kwargs.pop("_cb", None)
     xoxc, d_cookie = auth.get_credentials()
     try:
-        async with SlackClient(config.base_url, xoxc, d_cookie) as client:
+        async with SlackClient(config.base_url, xoxc, d_cookie, cb=cb) as client:
             return await client.api_call(method, **kwargs)
+    except CircuitOpenError as e:
+        raise ToolError(str(e)) from e
     except SlackAPIError as e:
         if e.error == "invalid_auth":
-            # Try re-extracting from Firefox
             try:
                 auth.invalidate()
                 auth.refresh_from_firefox()
@@ -42,7 +55,7 @@ async def _slack_call(auth: TokenManager, config: SlackConfig, method: str, **kw
                     method,
                 )
             xoxc, d_cookie = auth.get_credentials()
-            async with SlackClient(config.base_url, xoxc, d_cookie) as client:
+            async with SlackClient(config.base_url, xoxc, d_cookie, cb=cb) as client:
                 return await client.api_call(method, **kwargs)
         raise
 
@@ -293,6 +306,7 @@ def register_tools(mcp):
         count: Annotated[int, "Number of results to return (1-100)"] = 20,
         sort: Annotated[str, "Sort by: 'timestamp' (newest first) or 'score' (most relevant)"] = "timestamp",
         search_type: Annotated[str, "What to search: 'messages', 'files', or 'both'"] = "messages",
+        format: Annotated[str, "Output format: 'markdown' (default) or 'json'"] = "markdown",
     ) -> str:
         """Search Slack messages and files.
 
@@ -301,6 +315,8 @@ def register_tools(mcp):
         async def _run() -> str:
             auth, config = _get_deps(ctx)
             parts = []
+            json_messages = []
+            json_files = []
 
             if search_type in ("messages", "both"):
                 data = await _slack_call(
@@ -309,18 +325,28 @@ def register_tools(mcp):
                 )
                 matches = data.get("messages", {}).get("matches", [])
                 total = data.get("messages", {}).get("total", 0)
-                parts.append(f"## Messages ({total} total, showing {len(matches)})\n")
-                for m in matches:
-                    channel_name = m.get("channel", {}).get("name", "unknown")
-                    user = m.get("username", m.get("user", "unknown"))
-                    text = m.get("text", "")
-                    ts = m.get("ts", "")
-                    permalink = m.get("permalink", "")
-                    parts.append(f"**{user}** in #{channel_name} ({_format_ts(ts)}):")
-                    parts.append(text)
-                    if permalink:
-                        parts.append(f"[Link]({permalink})")
-                    parts.append("---")
+                if format == "json":
+                    for m in matches:
+                        json_messages.append({
+                            "channel_name": m.get("channel", {}).get("name", "unknown"),
+                            "user": m.get("username", m.get("user", "unknown")),
+                            "text": m.get("text", ""),
+                            "ts": m.get("ts", ""),
+                            "permalink": m.get("permalink", ""),
+                        })
+                else:
+                    parts.append(f"## Messages ({total} total, showing {len(matches)})\n")
+                    for m in matches:
+                        channel_name = m.get("channel", {}).get("name", "unknown")
+                        user = m.get("username", m.get("user", "unknown"))
+                        text = m.get("text", "")
+                        ts = m.get("ts", "")
+                        permalink = m.get("permalink", "")
+                        parts.append(f"**{user}** in #{channel_name} ({_format_ts(ts)}):")
+                        parts.append(text)
+                        if permalink:
+                            parts.append(f"[Link]({permalink})")
+                        parts.append("---")
 
             if search_type in ("files", "both"):
                 data = await _slack_call(
@@ -329,12 +355,25 @@ def register_tools(mcp):
                 )
                 matches = data.get("files", {}).get("matches", [])
                 total = data.get("files", {}).get("total", 0)
-                parts.append(f"## Files ({total} total, showing {len(matches)})\n")
-                for f in matches:
-                    name = f.get("name", "unnamed")
-                    filetype = f.get("filetype", "")
-                    user = f.get("user", "unknown")
-                    parts.append(f"- **{name}** ({filetype}) by {user}")
+                if format == "json":
+                    for f in matches:
+                        json_files.append({
+                            "name": f.get("name", "unnamed"),
+                            "filetype": f.get("filetype", ""),
+                            "url": f.get("url_private", ""),
+                            "user": f.get("user", "unknown"),
+                        })
+                else:
+                    parts.append(f"## Files ({total} total, showing {len(matches)})\n")
+                    for f in matches:
+                        name = f.get("name", "unnamed")
+                        filetype = f.get("filetype", "")
+                        user = f.get("user", "unknown")
+                        parts.append(f"- **{name}** ({filetype}) by {user}")
+
+            if format == "json":
+                payload = {"messages": json_messages, "files": json_files}
+                return _wrap_untrusted(_json.dumps(payload, indent=2))
 
             return _wrap_untrusted("\n".join(parts)) if parts else "_No results._"
 
@@ -458,6 +497,7 @@ def register_tools(mcp):
     async def slack_resolve_link(
         ctx: Context,
         url: Annotated[str, "Slack permalink (e.g. https://leanix.slack.com/archives/C0A28Q1BUR1/p1772719559214009)"],
+        format: Annotated[str, "Output format: 'markdown' (default) or 'json'"] = "markdown",
     ) -> str:
         """Parse a Slack permalink and return the message and its thread.
 
@@ -469,7 +509,7 @@ def register_tools(mcp):
 
             match = re.search(r"archives/([A-Z0-9]+)/p(\d+)", url)
             if not match:
-                return f"Could not parse Slack link: {url}"
+                raise ToolError(f"Could not parse Slack link: {url}")
 
             channel_id = match.group(1)
             raw_ts = match.group(2)
@@ -499,6 +539,20 @@ def register_tools(mcp):
 
             users = await _resolve_user_names(auth, config, user_ids)
 
+            if format == "json":
+                user_id = msg.get("user", "unknown")
+                payload = {
+                    "channel_id": channel_id,
+                    "ts": ts,
+                    "message": {
+                        "user": users.get(user_id, user_id),
+                        "text": msg.get("text", ""),
+                        "ts": msg.get("ts", ""),
+                    },
+                    "thread": _format_messages_json(thread_messages, users) if thread_messages and len(thread_messages) > 1 else None,
+                }
+                return _wrap_untrusted(_json.dumps(payload, indent=2))
+
             parts = [f"## Message in {channel_id}\n"]
             parts.append(_format_message(msg, users))
 
@@ -517,6 +571,7 @@ def register_tools(mcp):
     async def slack_users(
         ctx: Context,
         query: Annotated[str, "Name (or partial name) to search for"],
+        format: Annotated[str, "Output format: 'markdown' (default) or 'json'"] = "markdown",
     ) -> str:
         """Look up a Slack user by name.
 
@@ -526,6 +581,18 @@ def register_tools(mcp):
         async def _run() -> str:
             auth, config = _get_deps(ctx)
             query_lower = query.lower()
+
+            def _format_user_json(user: dict, dm_channel_id: str | None = None) -> str:
+                profile = user.get("profile", {})
+                payload = {
+                    "user_id": user.get("id"),
+                    "real_name": profile.get("real_name"),
+                    "display_name": profile.get("display_name"),
+                    "title": profile.get("title"),
+                    "status": f"{profile.get('status_emoji', '')} {profile.get('status_text', '')}".strip(),
+                    "dm_channel_id": dm_channel_id,
+                }
+                return _wrap_untrusted(_json.dumps(payload, indent=2))
 
             try:
                 stars_data = await _slack_call(auth, config, "stars.list", limit="100")
@@ -539,6 +606,8 @@ def register_tools(mcp):
                             name = profile.get("real_name", "")
                             if query_lower in name.lower():
                                 dm_id = ch.get("id") if isinstance(ch, dict) else None
+                                if format == "json":
+                                    return _format_user_json(info.get("user", {}), dm_channel_id=dm_id)
                                 return _wrap_untrusted(_format_user(info.get("user", {}), dm_channel_id=dm_id))
             except SlackAPIError as e:
                 logger.debug("stars.list lookup failed: %s", e)
@@ -555,6 +624,8 @@ def register_tools(mcp):
                         profile = info.get("user", {}).get("profile", {})
                         name = profile.get("real_name", "")
                         if query_lower in name.lower():
+                            if format == "json":
+                                return _format_user_json(info.get("user", {}), dm_channel_id=ch.get("id"))
                             return _wrap_untrusted(_format_user(info.get("user", {}), dm_channel_id=ch.get("id")))
             except SlackAPIError as e:
                 logger.debug("conversations.list DM lookup failed: %s", e)
@@ -569,6 +640,8 @@ def register_tools(mcp):
                     name = member.get("profile", {}).get("real_name", "")
                     display = member.get("profile", {}).get("display_name", "")
                     if query_lower in name.lower() or query_lower in display.lower():
+                        if format == "json":
+                            return _format_user_json(member)
                         return _wrap_untrusted(_format_user(member))
                 cursor = data.get("response_metadata", {}).get("next_cursor")
                 if not cursor:
@@ -585,6 +658,7 @@ def register_tools(mcp):
     async def slack_my_starred(
         ctx: Context,
         limit: Annotated[int, "Number of starred items to return (1-100)"] = 50,
+        format: Annotated[str, "Output format: 'markdown' (default) or 'json'"] = "markdown",
     ) -> str:
         """List your starred (saved) items — channels, DMs, group chats, messages.
 
@@ -599,6 +673,7 @@ def register_tools(mcp):
             if not items:
                 return "_No starred items._"
 
+            json_items: list[dict] = []
             parts = [f"## Starred Items ({len(items)})\n"]
 
             for item in items:
@@ -609,7 +684,10 @@ def register_tools(mcp):
                     channel = item.get("channel", "")
                     user = msg.get("user", "unknown")
                     text = msg.get("text", "")[:100]
-                    parts.append(f"- **Message** in {channel} by {user}: {text}")
+                    if format == "json":
+                        json_items.append({"type": item_type, "channel_id": channel, "name": f"{user}: {text}"})
+                    else:
+                        parts.append(f"- **Message** in {channel} by {user}: {text}")
 
                 elif item_type == "im":
                     ch = item.get("channel", {})
@@ -621,31 +699,49 @@ def register_tools(mcp):
                             name = info.get("user", {}).get("profile", {}).get("real_name", user_id)
                         except Exception:
                             name = user_id
-                        parts.append(f"- **DM** with {name} (channel: {ch_id})")
+                        if format == "json":
+                            json_items.append({"type": item_type, "channel_id": ch_id, "name": name})
+                        else:
+                            parts.append(f"- **DM** with {name} (channel: {ch_id})")
 
                 elif item_type == "channel":
                     ch = item.get("channel", {})
                     if isinstance(ch, dict):
                         name = ch.get("name", ch.get("id", ""))
                         ch_id = ch.get("id", "")
-                        parts.append(f"- **Channel** #{name} ({ch_id})")
+                        if format == "json":
+                            json_items.append({"type": item_type, "channel_id": ch_id, "name": name})
+                        else:
+                            parts.append(f"- **Channel** #{name} ({ch_id})")
 
                 elif item_type == "group":
                     ch = item.get("group", {})
                     if isinstance(ch, dict):
                         name = ch.get("name", ch.get("id", ""))
                         ch_id = ch.get("id", "")
-                        parts.append(f"- **Group** {name} ({ch_id})")
+                        if format == "json":
+                            json_items.append({"type": item_type, "channel_id": ch_id, "name": name})
+                        else:
+                            parts.append(f"- **Group** {name} ({ch_id})")
 
                 elif item_type == "mpim":
                     ch = item.get("channel", {})
                     if isinstance(ch, dict):
                         name = ch.get("name", ch.get("id", ""))
                         ch_id = ch.get("id", "")
-                        parts.append(f"- **Group DM** {name} ({ch_id})")
+                        if format == "json":
+                            json_items.append({"type": item_type, "channel_id": ch_id, "name": name})
+                        else:
+                            parts.append(f"- **Group DM** {name} ({ch_id})")
 
                 else:
-                    parts.append(f"- **{item_type}**: {str(item)[:80]}")
+                    if format == "json":
+                        json_items.append({"type": item_type, "channel_id": "", "name": str(item)[:80]})
+                    else:
+                        parts.append(f"- **{item_type}**: {str(item)[:80]}")
+
+            if format == "json":
+                return _wrap_untrusted(_json.dumps({"items": json_items}, indent=2))
 
             return _wrap_untrusted("\n".join(parts))
 
@@ -660,6 +756,7 @@ def register_tools(mcp):
         channel: Annotated[str, "Channel ID where the thread lives"],
         thread_ts: Annotated[str, "Timestamp of the parent message (e.g. '1772719559.214009')"],
         limit: Annotated[int, "Max replies to return (1-100)"] = 50,
+        format: Annotated[str, "Output format: 'markdown' (default) or 'json'"] = "markdown",
     ) -> str:
         """Read all replies in a Slack thread.
 
@@ -677,6 +774,14 @@ def register_tools(mcp):
             user_ids = {m.get("user") for m in messages if m.get("user")}
             users = await _resolve_user_names(auth, config, user_ids)
 
+            if format == "json":
+                payload = {
+                    "channel": channel,
+                    "thread_ts": thread_ts,
+                    "messages": _format_messages_json(messages, users),
+                }
+                return _wrap_untrusted(_json.dumps(payload, indent=2))
+
             header = f"## Thread in {channel} ({len(messages)} messages)\n"
             return _wrap_untrusted(header + _format_messages(messages, users))
 
@@ -689,6 +794,7 @@ def register_tools(mcp):
     async def slack_saved(
         ctx: Context,
         limit: Annotated[int, "Number of saved items to return (1-100)"] = 20,
+        format: Annotated[str, "Output format: 'markdown' (default) or 'json'"] = "markdown",
     ) -> str:
         """List your 'Save for later' items in Slack.
 
@@ -705,6 +811,7 @@ def register_tools(mcp):
                 return "_No saved items._"
 
             parts = [f"## Saved for Later ({len(items)} items)\n"]
+            json_items = []
 
             for item in items:
                 channel_id = item.get("item_id", "")
@@ -729,23 +836,45 @@ def register_tools(mcp):
                             except Exception:
                                 user_name = user_id
                             text = msgs[0].get("text", "")[:200]
-                            due_str = ""
-                            if date_due:
-                                due_str = f" | due: {_format_ts_date(date_due)}"
-                            if date_snoozed:
-                                due_str += f" | snoozed until: {_format_ts_date(date_snoozed)}"
-                            parts.append(f"**{user_name}** in {channel_id} ({state}{due_str}):")
-                            parts.append(f"{text}")
-                            parts.append("---")
+                            if format == "json":
+                                json_items.append({
+                                    "channel_id": channel_id,
+                                    "ts": ts,
+                                    "state": state,
+                                    "user_name": user_name,
+                                    "text": text,
+                                    "date_due": date_due,
+                                })
+                            else:
+                                due_str = ""
+                                if date_due:
+                                    due_str = f" | due: {_format_ts_date(date_due)}"
+                                if date_snoozed:
+                                    due_str += f" | snoozed until: {_format_ts_date(date_snoozed)}"
+                                parts.append(f"**{user_name}** in {channel_id} ({state}{due_str}):")
+                                parts.append(f"{text}")
+                                parts.append("---")
                         else:
-                            parts.append(f"- Saved message in {channel_id} (could not fetch)")
-                            parts.append("---")
+                            if format == "json":
+                                json_items.append({"channel_id": channel_id, "ts": ts, "state": state, "user_name": None, "text": None, "date_due": date_due})
+                            else:
+                                parts.append(f"- Saved message in {channel_id} (could not fetch)")
+                                parts.append("---")
                     except Exception:
-                        parts.append(f"- Saved message in {channel_id} (ts: {ts})")
-                        parts.append("---")
+                        if format == "json":
+                            json_items.append({"channel_id": channel_id, "ts": ts, "state": state, "user_name": None, "text": None, "date_due": date_due})
+                        else:
+                            parts.append(f"- Saved message in {channel_id} (ts: {ts})")
+                            parts.append("---")
                 else:
-                    parts.append(f"- {item.get('item_type', 'unknown')}: {channel_id}")
-                    parts.append("---")
+                    if format == "json":
+                        json_items.append({"channel_id": channel_id, "ts": ts, "state": state, "user_name": None, "text": None, "date_due": date_due})
+                    else:
+                        parts.append(f"- {item.get('item_type', 'unknown')}: {channel_id}")
+                        parts.append("---")
+
+            if format == "json":
+                return _wrap_untrusted(_json.dumps({"items": json_items}, indent=2))
 
             return _wrap_untrusted("\n".join(parts))
 
@@ -773,7 +902,7 @@ def register_tools(mcp):
             if url:
                 match = re.search(r"archives/([A-Z0-9]+)/p(\d+)", url)
                 if not match:
-                    return f"Could not parse Slack link: {url}"
+                    raise ToolError(f"Could not parse Slack link: {url}")
                 channel_id = match.group(1)
                 raw_ts = match.group(2)
                 msg_ts = raw_ts[:-6] + "." + raw_ts[-6:]
@@ -781,7 +910,7 @@ def register_tools(mcp):
                 channel_id = channel
                 msg_ts = ts
             else:
-                return "Provide either a `url` or both `channel` and `ts`."
+                raise ToolError("Provide either a `url` or both `channel` and `ts`.")
 
             data = await _slack_call(
                 auth, config, "conversations.history",
@@ -872,6 +1001,7 @@ def register_tools(mcp):
         oldest: Annotated[str | None, "Only messages after this Unix timestamp (applies to all channels)"] = None,
         limit_per_channel: Annotated[int, "Max messages per channel (1-100)"] = 15,
         include_threads: Annotated[bool, "If true, fetch and inline thread replies for each threaded message"] = False,
+        format: Annotated[str, "Output format: 'markdown' (default) or 'json'"] = "markdown",
     ) -> str:
         """Fetch history for multiple channels/DMs in one call.
 
@@ -888,9 +1018,9 @@ def register_tools(mcp):
             try:
                 channel_ids = _json.loads(channels)
             except _json.JSONDecodeError:
-                return "Error: `channels` must be a valid JSON array of strings."
+                raise ToolError("`channels` must be a valid JSON array of strings.")
             if not isinstance(channel_ids, list) or not channel_ids:
-                return "No channels requested."
+                raise ToolError("No channels requested.")
 
             limit = _clamp(limit_per_channel)
             sem = asyncio.Semaphore(10)
@@ -985,6 +1115,19 @@ def register_tools(mcp):
                     channel_names: dict[str, str] = dict(name_results)
 
                     active = len(channel_messages)
+
+                    if format == "json":
+                        payload = {
+                            "channels": {
+                                ch_id: {
+                                    "display": channel_names.get(ch_id, ch_id),
+                                    "messages": _format_messages_json(msgs, users),
+                                }
+                                for ch_id, msgs in channel_messages.items()
+                            }
+                        }
+                        return _wrap_untrusted(_json.dumps(payload, indent=2))
+
                     parts = [f"## Batch History ({len(channel_ids)} channels, {active} with activity)\n"]
 
                     for ch_id in channel_ids:
