@@ -5,6 +5,7 @@ import json as _json
 import logging
 import re
 import tempfile
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated
@@ -15,6 +16,7 @@ from fastmcp import Context
 from fastmcp.exceptions import ToolError
 
 from slack_mcp.auth import AuthenticationError, TokenManager
+from slack_mcp.cache import ChannelCache, UserCache
 from slack_mcp.config import SlackConfig
 from slack_mcp.observability import track_tool_call
 from slack_mcp.resilience import CircuitBreaker, CircuitOpenError
@@ -28,6 +30,11 @@ def _get_deps(ctx: Context) -> tuple[TokenManager, SlackConfig]:
 
 def _get_cb(ctx: Context) -> CircuitBreaker:
     return ctx.request_context.lifespan_context["cb"]
+
+
+def _get_caches(ctx: Context) -> tuple[ChannelCache, UserCache]:
+    lc = ctx.request_context.lifespan_context
+    return lc["channel_cache"], lc["user_cache"]
 
 
 async def _slack_call(
@@ -75,6 +82,26 @@ async def _slack_download(auth: TokenManager, config: SlackConfig, url: str) -> 
 def _clamp(value: int, lo: int = 1, hi: int = 100) -> int:
     """Clamp an integer to [lo, hi]."""
     return max(lo, min(hi, value))
+
+
+_TIME_RE = re.compile(r"^(\d+)([hdwm])$", re.IGNORECASE)
+_TIME_MULTIPLIERS = {"h": 3600, "d": 86400, "w": 604800, "m": 2592000}
+
+
+def _parse_time_limit(value: str | None) -> str | None:
+    """Convert human-readable durations (1d, 2w, 3h, 1m) to Unix timestamps.
+
+    Raw Unix timestamps and None pass through unchanged.
+    """
+    if not value:
+        return value
+    match = _TIME_RE.match(value.strip())
+    if match:
+        amount = int(match.group(1))
+        unit = match.group(2).lower()
+        delta = amount * _TIME_MULTIPLIERS[unit]
+        return str(time.time() - delta)
+    return value
 
 
 def _format_ts(ts: str) -> str:
@@ -267,10 +294,28 @@ def _format_messages_json(messages: list[dict], users: dict | None = None) -> li
 async def _resolve_user_names(
     auth: TokenManager, config: SlackConfig, user_ids: set[str],
     client: SlackClient | None = None,
+    cache: UserCache | None = None,
 ) -> dict[str, str]:
     """Resolve user IDs to display names. Parallel when a shared client is provided."""
     if not user_ids:
         return {}
+
+    names: dict[str, str] = {}
+    uncached: set[str] = set()
+
+    if cache:
+        for uid in user_ids:
+            cached = cache.get(uid)
+            if cached:
+                names[uid] = cached
+            else:
+                uncached.add(uid)
+    else:
+        uncached = set(user_ids)
+
+    if not uncached:
+        return names
+
     if client:
         async def _resolve_one(uid: str) -> tuple[str, str]:
             try:
@@ -279,17 +324,21 @@ async def _resolve_user_names(
                 return uid, profile.get("real_name") or profile.get("display_name") or uid
             except Exception:
                 return uid, uid
-        results = await asyncio.gather(*(_resolve_one(uid) for uid in user_ids))
-        return dict(results)
+        results = await asyncio.gather(*(_resolve_one(uid) for uid in uncached))
+        fetched = dict(results)
+    else:
+        fetched = {}
+        for uid in uncached:
+            try:
+                data = await _slack_call(auth, config, "users.info", user=uid)
+                profile = data.get("user", {}).get("profile", {})
+                fetched[uid] = profile.get("real_name") or profile.get("display_name") or uid
+            except Exception:
+                fetched[uid] = uid
 
-    names = {}
-    for uid in user_ids:
-        try:
-            data = await _slack_call(auth, config, "users.info", user=uid)
-            profile = data.get("user", {}).get("profile", {})
-            names[uid] = profile.get("real_name") or profile.get("display_name") or uid
-        except Exception:
-            names[uid] = uid
+    if cache and fetched:
+        cache.update(fetched)
+    names.update(fetched)
     return names
 
 
@@ -387,8 +436,8 @@ def register_tools(mcp):
         ctx: Context,
         channel: Annotated[str, "Channel ID (C...), DM ID (D...), user ID (U...), or channel name (e.g. 'general')"],
         limit: Annotated[int, "Number of messages to return (1-100)"] = 20,
-        oldest: Annotated[str | None, "Only messages after this Unix timestamp"] = None,
-        latest: Annotated[str | None, "Only messages before this Unix timestamp"] = None,
+        oldest: Annotated[str | None, "Only messages after this time. Accepts Unix timestamp or human shorthand: 1d, 2w, 3h, 1m (days, weeks, hours, months)"] = None,
+        latest: Annotated[str | None, "Only messages before this time. Accepts Unix timestamp or human shorthand: 1d, 2w, 3h, 1m"] = None,
         format: Annotated[str, "Output format: 'markdown' (default) or 'json' (structured data with ts, user_id, thread_ts)"] = "markdown",
     ) -> str:
         """Read message history from a channel or DM.
@@ -407,10 +456,12 @@ def register_tools(mcp):
                 channel_id, channel_display = await _resolve_channel_name(auth, config, channel)
 
             params = {"channel": channel_id, "limit": str(_clamp(limit))}
-            if oldest:
-                params["oldest"] = oldest
-            if latest:
-                params["latest"] = latest
+            parsed_oldest = _parse_time_limit(oldest)
+            parsed_latest = _parse_time_limit(latest)
+            if parsed_oldest:
+                params["oldest"] = parsed_oldest
+            if parsed_latest:
+                params["latest"] = parsed_latest
 
             data = await _slack_call(auth, config, "conversations.history", **params)
             messages = data.get("messages", [])
@@ -998,7 +1049,7 @@ def register_tools(mcp):
     async def slack_batch_history(
         ctx: Context,
         channels: Annotated[str, "JSON array of channel/DM IDs (e.g. '[\"C06JC8DATN3\",\"D07PM8CGMML\"]')"],
-        oldest: Annotated[str | None, "Only messages after this Unix timestamp (applies to all channels)"] = None,
+        oldest: Annotated[str | None, "Only messages after this time (applies to all channels). Accepts Unix timestamp or human shorthand: 1d, 2w, 3h, 1m"] = None,
         limit_per_channel: Annotated[int, "Max messages per channel (1-100)"] = 15,
         include_threads: Annotated[bool, "If true, fetch and inline thread replies for each threaded message"] = False,
         format: Annotated[str, "Output format: 'markdown' (default) or 'json'"] = "markdown",
@@ -1023,6 +1074,7 @@ def register_tools(mcp):
                 raise ToolError("No channels requested.")
 
             limit = _clamp(limit_per_channel)
+            parsed_oldest = _parse_time_limit(oldest)
             sem = asyncio.Semaphore(10)
 
             xoxc, d_cookie = auth.get_credentials()
@@ -1032,8 +1084,8 @@ def register_tools(mcp):
                     async def fetch_one(ch_id: str) -> tuple[str, list[dict]]:
                         async with sem:
                             params: dict = {"channel": ch_id, "limit": str(limit)}
-                            if oldest:
-                                params["oldest"] = oldest
+                            if parsed_oldest:
+                                params["oldest"] = parsed_oldest
                             try:
                                 data = await _slack_call_with_client(client, "conversations.history", **params)
                                 return ch_id, data.get("messages", [])
@@ -1411,7 +1463,10 @@ async def _resolve_user_to_dm(auth: TokenManager, config: SlackConfig, user_id: 
     return channel["id"], f"DM with {name}"
 
 
-async def _resolve_channel_name(auth: TokenManager, config: SlackConfig, name: str) -> tuple[str, str]:
+async def _resolve_channel_name(
+    auth: TokenManager, config: SlackConfig, name: str,
+    cache: ChannelCache | None = None,
+) -> tuple[str, str]:
     """Resolve a channel name to (channel_id, display_name).
 
     Uses search.messages as a fast single-call lookup instead of paginating
@@ -1419,6 +1474,11 @@ async def _resolve_channel_name(auth: TokenManager, config: SlackConfig, name: s
     Falls back to one page of conversations.list if search returns nothing.
     """
     name_clean = name.lstrip("#")
+
+    if cache:
+        cached = cache.get(name_clean)
+        if cached:
+            return cached, name_clean
 
     # Strategy 1: Use search to find channel ID (single API call)
     try:
@@ -1431,6 +1491,8 @@ async def _resolve_channel_name(auth: TokenManager, config: SlackConfig, name: s
             ch = matches[0].get("channel", {})
             ch_id = ch.get("id")
             if ch_id:
+                if cache:
+                    cache.update({name_clean: ch_id})
                 return ch_id, name_clean
     except SlackAPIError as e:
         logger.debug("search-based channel lookup failed: %s", e)
@@ -1443,6 +1505,8 @@ async def _resolve_channel_name(auth: TokenManager, config: SlackConfig, name: s
         )
         for ch in data.get("channels", []):
             if ch.get("name") == name_clean:
+                if cache:
+                    cache.update({name_clean: ch["id"]})
                 return ch["id"], name_clean
 
     raise SlackAPIError(f"Channel '{name}' not found", "conversations.list")

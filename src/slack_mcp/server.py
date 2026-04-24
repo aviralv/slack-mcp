@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 from fastmcp import FastMCP
 
 from slack_mcp.auth import AuthenticationError, TokenManager
+from slack_mcp.cache import ChannelCache, UserCache
 from slack_mcp.config import SlackConfig
 from slack_mcp.observability import setup_logging
 from slack_mcp.resilience import CircuitBreaker
@@ -34,6 +35,8 @@ async def lifespan(server: FastMCP):
             failure_threshold=config.cb_failure_threshold,
             recovery_timeout=config.cb_recovery_timeout,
         ),
+        "channel_cache": ChannelCache(),
+        "user_cache": UserCache(),
     }
 
 
