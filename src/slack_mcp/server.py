@@ -57,6 +57,8 @@ mcp = FastMCP(
         "- slack_saved: List 'Save for later' items with due dates\n"
         "- slack_batch_history: Fetch history for multiple channels/DMs in one call "
         "(parallel, connection-reusing)\n"
+        "- slack_mention_status: Check if @-mentions have been resolved "
+        "(replied, reacted, or active elsewhere)\n"
         "- slack_message_files: List files attached to a specific message\n"
         "- slack_download_file: Download a Slack file attachment to local disk\n"
         "- slack_dm_status: Check DM reply status (replied vs unanswered) "

@@ -236,3 +236,303 @@ class TestSlackUnreads:
         assert channels[0]["type"] == "im"
         assert channels[1]["type"] == "mpim"
         assert data["total_unread"] == 7
+
+
+class TestSlackMentionStatus:
+    """Test the mention_status tool."""
+
+    def _parse_result(self, raw: str) -> list:
+        return json.loads(
+            raw.split("[BEGIN UNTRUSTED CONTENT FROM Slack]\n")[1]
+            .split("\n[END UNTRUSTED CONTENT")[0]
+        )
+
+    async def test_invalid_json_raises(self, mock_ctx):
+        tools = _capture_tools()
+        fn = tools["slack_mention_status"]
+
+        with pytest.raises(ToolError, match="valid JSON"):
+            await fn(mock_ctx, mentions="not json", user_id="USELF")
+
+    async def test_empty_array_raises(self, mock_ctx):
+        tools = _capture_tools()
+        fn = tools["slack_mention_status"]
+
+        with pytest.raises(ToolError, match="No mentions"):
+            await fn(mock_ctx, mentions="[]", user_id="USELF")
+
+    async def test_invalid_user_id_raises(self, mock_ctx):
+        tools = _capture_tools()
+        fn = tools["slack_mention_status"]
+
+        with pytest.raises(ToolError, match="user_id"):
+            await fn(mock_ctx, mentions='[{"channel":"C1","ts":"1.0"}]', user_id="bad")
+
+    async def test_invalid_active_since_ts_raises(self, mock_ctx):
+        tools = _capture_tools()
+        fn = tools["slack_mention_status"]
+
+        with pytest.raises(ToolError, match="active_since_ts"):
+            await fn(mock_ctx,
+                     mentions='[{"channel":"C1","ts":"1.0"}]',
+                     user_id="USELF",
+                     active_since_ts="yesterday")
+
+    async def test_resolved_via_reply_users(self, mock_ctx):
+        tools = _capture_tools()
+        fn = tools["slack_mention_status"]
+        auth = mock_ctx.request_context.lifespan_context["auth"]
+        auth.get_credentials.return_value = ("xoxc-test", "d-cookie-test")
+
+        async def fake_api_call(method, **kwargs):
+            if method == "conversations.replies":
+                return {"messages": [
+                    {"ts": "100.0", "user": "UOTHER", "text": "Hey <@USELF>",
+                     "reply_users": ["USELF"], "reactions": []},
+                    {"ts": "100.1", "user": "USELF", "text": "Got it"},
+                ]}
+            return {"messages": []}
+
+        with patch("slack_mcp.tools.SlackClient") as MockClient:
+            client_instance = AsyncMock()
+            client_instance.api_call = AsyncMock(side_effect=fake_api_call)
+            MockClient.return_value.__aenter__ = AsyncMock(return_value=client_instance)
+            MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
+
+            result = await fn(mock_ctx,
+                              mentions='[{"channel":"C001","ts":"100.0"}]',
+                              user_id="USELF")
+
+        data = self._parse_result(result)
+        assert data[0]["status"] == "resolved"
+        assert data[0]["signal"] == "reply_users"
+
+    async def test_resolved_via_reaction(self, mock_ctx):
+        tools = _capture_tools()
+        fn = tools["slack_mention_status"]
+        auth = mock_ctx.request_context.lifespan_context["auth"]
+        auth.get_credentials.return_value = ("xoxc-test", "d-cookie-test")
+
+        async def fake_api_call(method, **kwargs):
+            if method == "conversations.replies":
+                return {"messages": [
+                    {"ts": "200.0", "user": "UOTHER", "text": "Hey <@USELF>",
+                     "reply_users": [], "reactions": [
+                         {"name": "white_check_mark", "users": ["USELF"]}
+                     ]},
+                ]}
+            return {"messages": []}
+
+        with patch("slack_mcp.tools.SlackClient") as MockClient:
+            client_instance = AsyncMock()
+            client_instance.api_call = AsyncMock(side_effect=fake_api_call)
+            MockClient.return_value.__aenter__ = AsyncMock(return_value=client_instance)
+            MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
+
+            result = await fn(mock_ctx,
+                              mentions='[{"channel":"C001","ts":"200.0"}]',
+                              user_id="USELF")
+
+        data = self._parse_result(result)
+        assert data[0]["status"] == "resolved"
+        assert data[0]["signal"] == "reaction"
+
+    async def test_resolved_via_same_channel_reply(self, mock_ctx):
+        tools = _capture_tools()
+        fn = tools["slack_mention_status"]
+        auth = mock_ctx.request_context.lifespan_context["auth"]
+        auth.get_credentials.return_value = ("xoxc-test", "d-cookie-test")
+
+        async def fake_api_call(method, **kwargs):
+            if method == "conversations.replies":
+                return {"messages": [
+                    {"ts": "300.0", "user": "UOTHER", "text": "Hey <@USELF>",
+                     "reply_users": [], "reactions": []},
+                ]}
+            if method == "conversations.history":
+                return {"messages": [
+                    {"ts": "300.5", "user": "USELF", "text": "Done"},
+                ]}
+            return {}
+
+        with patch("slack_mcp.tools.SlackClient") as MockClient:
+            client_instance = AsyncMock()
+            client_instance.api_call = AsyncMock(side_effect=fake_api_call)
+            MockClient.return_value.__aenter__ = AsyncMock(return_value=client_instance)
+            MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
+
+            result = await fn(mock_ctx,
+                              mentions='[{"channel":"C001","ts":"300.0"}]',
+                              user_id="USELF")
+
+        data = self._parse_result(result)
+        assert data[0]["status"] == "resolved"
+        assert data[0]["signal"] == "same_channel_reply"
+
+    async def test_dm_short_circuit_resolved(self, mock_ctx):
+        tools = _capture_tools()
+        fn = tools["slack_mention_status"]
+        auth = mock_ctx.request_context.lifespan_context["auth"]
+        auth.get_credentials.return_value = ("xoxc-test", "d-cookie-test")
+
+        async def fake_api_call(method, **kwargs):
+            return {"messages": [
+                {"user": "USELF", "text": "My reply", "ts": "400.1"},
+                {"user": "UOTHER", "text": "Hey", "ts": "400.0"},
+            ]}
+
+        with patch("slack_mcp.tools.SlackClient") as MockClient:
+            client_instance = AsyncMock()
+            client_instance.api_call = AsyncMock(side_effect=fake_api_call)
+            MockClient.return_value.__aenter__ = AsyncMock(return_value=client_instance)
+            MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
+
+            result = await fn(mock_ctx,
+                              mentions='[{"channel":"D001","ts":"400.0"}]',
+                              user_id="USELF")
+
+        data = self._parse_result(result)
+        assert data[0]["status"] == "resolved"
+        assert data[0]["signal"] == "dm_last_sender"
+
+    async def test_dm_short_circuit_unresolved(self, mock_ctx):
+        tools = _capture_tools()
+        fn = tools["slack_mention_status"]
+        auth = mock_ctx.request_context.lifespan_context["auth"]
+        auth.get_credentials.return_value = ("xoxc-test", "d-cookie-test")
+
+        async def fake_api_call(method, **kwargs):
+            return {"messages": [
+                {"user": "UOTHER", "text": "You there?", "ts": "500.0"},
+            ]}
+
+        with patch("slack_mcp.tools.SlackClient") as MockClient:
+            client_instance = AsyncMock()
+            client_instance.api_call = AsyncMock(side_effect=fake_api_call)
+            MockClient.return_value.__aenter__ = AsyncMock(return_value=client_instance)
+            MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
+
+            result = await fn(mock_ctx,
+                              mentions='[{"channel":"D002","ts":"500.0"}]',
+                              user_id="USELF")
+
+        data = self._parse_result(result)
+        assert data[0]["status"] == "unresolved"
+        assert data[0]["signal"] is None
+
+    async def test_possibly_resolved_cross_channel(self, mock_ctx):
+        tools = _capture_tools()
+        fn = tools["slack_mention_status"]
+        auth = mock_ctx.request_context.lifespan_context["auth"]
+        auth.get_credentials.return_value = ("xoxc-test", "d-cookie-test")
+
+        async def fake_api_call(method, **kwargs):
+            if method == "conversations.replies":
+                return {"messages": [
+                    {"ts": "600.0", "user": "UOTHER", "text": "Hey <@USELF>",
+                     "reply_users": [], "reactions": []},
+                ]}
+            return {"messages": []}
+
+        with patch("slack_mcp.tools.SlackClient") as MockClient:
+            client_instance = AsyncMock()
+            client_instance.api_call = AsyncMock(side_effect=fake_api_call)
+            MockClient.return_value.__aenter__ = AsyncMock(return_value=client_instance)
+            MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
+
+            result = await fn(mock_ctx,
+                              mentions='[{"channel":"C001","ts":"600.0"}]',
+                              user_id="USELF",
+                              active_since_ts="700.0")
+
+        data = self._parse_result(result)
+        assert data[0]["status"] == "possibly_resolved"
+        assert data[0]["signal"] == "cross_channel_activity"
+
+    async def test_unresolved(self, mock_ctx):
+        tools = _capture_tools()
+        fn = tools["slack_mention_status"]
+        auth = mock_ctx.request_context.lifespan_context["auth"]
+        auth.get_credentials.return_value = ("xoxc-test", "d-cookie-test")
+
+        async def fake_api_call(method, **kwargs):
+            if method == "conversations.replies":
+                return {"messages": [
+                    {"ts": "700.0", "user": "UOTHER", "text": "Hey <@USELF>",
+                     "reply_users": [], "reactions": []},
+                ]}
+            return {"messages": []}
+
+        with patch("slack_mcp.tools.SlackClient") as MockClient:
+            client_instance = AsyncMock()
+            client_instance.api_call = AsyncMock(side_effect=fake_api_call)
+            MockClient.return_value.__aenter__ = AsyncMock(return_value=client_instance)
+            MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
+
+            result = await fn(mock_ctx,
+                              mentions='[{"channel":"C001","ts":"700.0"}]',
+                              user_id="USELF")
+
+        data = self._parse_result(result)
+        assert data[0]["status"] == "unresolved"
+        assert data[0]["signal"] is None
+
+    async def test_multiple_mentions_parallel(self, mock_ctx):
+        tools = _capture_tools()
+        fn = tools["slack_mention_status"]
+        auth = mock_ctx.request_context.lifespan_context["auth"]
+        auth.get_credentials.return_value = ("xoxc-test", "d-cookie-test")
+
+        async def fake_api_call(method, **kwargs):
+            ch = kwargs.get("channel", "")
+            if method == "conversations.replies" and ch == "C001":
+                return {"messages": [
+                    {"ts": "800.0", "user": "UOTHER", "text": "Hey",
+                     "reply_users": ["USELF"], "reactions": []},
+                ]}
+            if method == "conversations.replies" and ch == "C002":
+                return {"messages": [
+                    {"ts": "801.0", "user": "UOTHER", "text": "Hey",
+                     "reply_users": [], "reactions": []},
+                ]}
+            return {"messages": []}
+
+        with patch("slack_mcp.tools.SlackClient") as MockClient:
+            client_instance = AsyncMock()
+            client_instance.api_call = AsyncMock(side_effect=fake_api_call)
+            MockClient.return_value.__aenter__ = AsyncMock(return_value=client_instance)
+            MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
+
+            result = await fn(mock_ctx,
+                              mentions='[{"channel":"C001","ts":"800.0"},{"channel":"C002","ts":"801.0"}]',
+                              user_id="USELF")
+
+        data = self._parse_result(result)
+        assert len(data) == 2
+        assert data[0]["status"] == "resolved"
+        assert data[1]["status"] == "unresolved"
+
+    async def test_api_error_graceful(self, mock_ctx):
+        tools = _capture_tools()
+        fn = tools["slack_mention_status"]
+        auth = mock_ctx.request_context.lifespan_context["auth"]
+        auth.get_credentials.return_value = ("xoxc-test", "d-cookie-test")
+
+        from slack_mcp.slack_client import SlackAPIError
+
+        async def fake_api_call(method, **kwargs):
+            raise SlackAPIError("channel_not_found", method)
+
+        with patch("slack_mcp.tools.SlackClient") as MockClient:
+            client_instance = AsyncMock()
+            client_instance.api_call = AsyncMock(side_effect=fake_api_call)
+            MockClient.return_value.__aenter__ = AsyncMock(return_value=client_instance)
+            MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
+
+            result = await fn(mock_ctx,
+                              mentions='[{"channel":"C999","ts":"900.0"}]',
+                              user_id="USELF")
+
+        data = self._parse_result(result)
+        assert data[0]["status"] == "unresolved"
+        assert "error" in data[0]

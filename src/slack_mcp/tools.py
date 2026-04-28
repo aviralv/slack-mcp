@@ -1242,6 +1242,112 @@ def register_tools(mcp, config: SlackConfig | None = None):
 
         return await track_tool_call("slack_batch_history", _run())
 
+    @_tool("slack_mention_status",
+        annotations={"readOnlyHint": True, "openWorldHint": True},
+        meta={"anthropic/searchHint": "check if @-mentions have been resolved by the user"},
+    )
+    async def slack_mention_status(
+        ctx: Context,
+        mentions: Annotated[str, 'JSON array of {channel, ts} objects to check, e.g. \'[{"channel":"C123","ts":"1777301588.288309"}]\''],
+        user_id: Annotated[str, "Slack user ID (U...) whose resolution status to check"],
+        active_since_ts: Annotated[str | None, "Unix timestamp of user's most recent post anywhere (string) — distinguishes possibly_resolved from unresolved"] = None,
+    ) -> str:
+        """Check if specific @-mentions have been resolved (replied, reacted, or active elsewhere).
+
+        Takes a batch of mentions and returns per-mention resolution status.
+        Uses reply_users, reactions, same-channel history, and cross-channel
+        activity signals. DMs are short-circuited via last-message check.
+        """
+        async def _run() -> str:
+            auth, config = _get_deps(ctx)
+            cb = _get_cb(ctx)
+
+            try:
+                mention_list = _json.loads(mentions)
+            except _json.JSONDecodeError:
+                raise ToolError("`mentions` must be a valid JSON array.")
+            if not isinstance(mention_list, list) or not mention_list:
+                raise ToolError("No mentions to check.")
+            if not user_id or not user_id.startswith("U"):
+                raise ToolError("`user_id` must be a Slack user ID starting with 'U'.")
+
+            try:
+                active_ts = float(active_since_ts) if active_since_ts else None
+            except ValueError:
+                raise ToolError("`active_since_ts` must be a numeric Unix timestamp string.")
+            xoxc, d_cookie = auth.get_credentials()
+            sem = asyncio.Semaphore(10)
+
+            async def check_one(client, mention: dict) -> dict:
+                channel = mention.get("channel", "")
+                ts = mention.get("ts", "")
+                if not channel or not ts:
+                    return {"channel": channel, "ts": ts, "status": "unresolved",
+                            "signal": None, "error": "missing channel or ts"}
+
+                base = {"channel": channel, "ts": ts}
+
+                try:
+                    if channel.startswith("D"):
+                        async with sem:
+                            data = await _slack_call_with_client(
+                                client, "conversations.history",
+                                channel=channel, limit="2",
+                            )
+                        msgs = data.get("messages", [])
+                        if msgs and msgs[0].get("user") == user_id:
+                            return {**base, "status": "resolved", "signal": "dm_last_sender"}
+                        return {**base, "status": "unresolved", "signal": None}
+
+                    async with sem:
+                        thread_data = await _slack_call_with_client(
+                            client, "conversations.replies",
+                            channel=channel, ts=ts, limit="50",
+                        )
+                    thread_msgs = thread_data.get("messages", [])
+
+                    if thread_msgs:
+                        parent = thread_msgs[0]
+                        if user_id in parent.get("reply_users", []):
+                            return {**base, "status": "resolved", "signal": "reply_users"}
+
+                        for msg in thread_msgs:
+                            for reaction in msg.get("reactions", []):
+                                if (reaction.get("name") in _NAMED_REACTIONS
+                                        and user_id in reaction.get("users", [])):
+                                    return {**base, "status": "resolved", "signal": "reaction"}
+
+                    async with sem:
+                        hist_data = await _slack_call_with_client(
+                            client, "conversations.history",
+                            channel=channel, oldest=ts, limit="20",
+                        )
+                    for msg in hist_data.get("messages", []):
+                        if msg.get("user") == user_id and msg.get("ts") != ts:
+                            return {**base, "status": "resolved", "signal": "same_channel_reply"}
+
+                    if active_ts is not None and float(ts) <= active_ts:
+                        return {**base, "status": "possibly_resolved",
+                                "signal": "cross_channel_activity"}
+
+                    return {**base, "status": "unresolved", "signal": None}
+
+                except SlackAPIError as e:
+                    return {**base, "status": "unresolved", "signal": None,
+                            "error": str(e)}
+                except Exception as e:
+                    return {**base, "status": "unresolved", "signal": None,
+                            "error": str(e)}
+
+            async with SlackClient(config.base_url, xoxc, d_cookie, cb=cb) as client:
+                results = await asyncio.gather(
+                    *(check_one(client, m) for m in mention_list)
+                )
+
+            return _wrap_untrusted(_json.dumps(list(results), indent=2))
+
+        return await track_tool_call("slack_mention_status", _run())
+
     @_tool("slack_dm_status",
         annotations={"readOnlyHint": True, "openWorldHint": True},
         meta={"anthropic/searchHint": "check DM reply status — replied or unanswered"},
