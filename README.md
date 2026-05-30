@@ -37,6 +37,7 @@ claude mcp add slack-mcp -- slack-mcp
 | `slack_batch_history` | Fetch history for multiple channels in one call |
 | `slack_message_files` | List files attached to a message |
 | `slack_download_file` | Download a file attachment to local disk |
+| `slack_catch_up` | "What did I miss since X?" — composes DMs, mentions, and channel activity into one call |
 
 ## How Auth Works
 
