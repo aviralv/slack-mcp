@@ -826,3 +826,130 @@ class TestSlackCatchUp:
         data = self._parse_result(result)
         assert len(data["unresolved_mentions"]) == 1
         assert data["unresolved_mentions"][0]["trigger"] == "channel"
+
+    async def test_channel_activity_fetched(self, mock_ctx):
+        tools = _capture_tools()
+        fn = tools["slack_catch_up"]
+        auth = mock_ctx.request_context.lifespan_context["auth"]
+        auth.get_credentials.return_value = ("xoxc-test", "d-cookie-test")
+
+        async def fake_api_call(method, **kwargs):
+            if method == "auth.test":
+                return {"user_id": "USELF"}
+            if method == "stars.list":
+                return {"items": [
+                    {"type": "channel", "channel": {"id": "C100", "name": "general"}},
+                ]}
+            if method == "users.conversations":
+                return {"channels": []}
+            if method == "search.messages":
+                return {"messages": {"matches": []}}
+            if method == "conversations.history" and kwargs.get("channel") == "C100":
+                return {"messages": [
+                    {"user": "UOTHER", "text": "Hello channel", "ts": "9999999999.000"},
+                ], "has_more": False}
+            if method == "conversations.info":
+                return {"channel": {"name": "general"}}
+            if method == "users.info":
+                return {"user": {"profile": {"real_name": "Other"}}}
+            return {}
+
+        with patch("slack_mcp.tools.SlackClient") as MockClient:
+            client_instance = AsyncMock()
+            client_instance.api_call = AsyncMock(side_effect=fake_api_call)
+            MockClient.return_value.__aenter__ = AsyncMock(return_value=client_instance)
+            MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
+
+            result = await fn(mock_ctx, since="1d", format="json")
+
+        data = self._parse_result(result)
+        assert "C100" in data["channel_activity"]
+        assert data["channel_activity"]["C100"]["truncated"] is False
+        assert len(data["channel_activity"]["C100"]["messages"]) == 1
+
+    async def test_truncated_flag_set_on_has_more(self, mock_ctx):
+        tools = _capture_tools()
+        fn = tools["slack_catch_up"]
+        auth = mock_ctx.request_context.lifespan_context["auth"]
+        auth.get_credentials.return_value = ("xoxc-test", "d-cookie-test")
+
+        async def fake_api_call(method, **kwargs):
+            if method == "auth.test":
+                return {"user_id": "USELF"}
+            if method == "stars.list":
+                return {"items": [
+                    {"type": "channel", "channel": {"id": "C100", "name": "general"}},
+                ]}
+            if method == "users.conversations":
+                return {"channels": []}
+            if method == "search.messages":
+                return {"messages": {"matches": []}}
+            if method == "conversations.history":
+                return {"messages": [
+                    {"user": "UOTHER", "text": "msg", "ts": "9999999999.000"},
+                ], "has_more": True}
+            if method == "conversations.info":
+                return {"channel": {"name": "general"}}
+            return {}
+
+        with patch("slack_mcp.tools.SlackClient") as MockClient:
+            client_instance = AsyncMock()
+            client_instance.api_call = AsyncMock(side_effect=fake_api_call)
+            MockClient.return_value.__aenter__ = AsyncMock(return_value=client_instance)
+            MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
+
+            result = await fn(mock_ctx, since="1d", format="json")
+
+        data = self._parse_result(result)
+        assert data["channel_activity"]["C100"]["truncated"] is True
+        assert "C100" in data["summary"]["truncated_channels"]
+
+    async def test_max_total_short_circuits_channel_fetch(self, mock_ctx):
+        tools = _capture_tools()
+        fn = tools["slack_catch_up"]
+        auth = mock_ctx.request_context.lifespan_context["auth"]
+        auth.get_credentials.return_value = ("xoxc-test", "d-cookie-test")
+
+        history_calls: list[str] = []
+
+        async def fake_api_call(method, **kwargs):
+            if method == "auth.test":
+                return {"user_id": "USELF"}
+            if method == "stars.list":
+                return {"items": [
+                    {"type": "im", "channel": {"id": "D001", "user": "U1"}},
+                    {"type": "im", "channel": {"id": "D002", "user": "U2"}},
+                    {"type": "channel", "channel": {"id": "C500", "name": "general"}},
+                ]}
+            if method == "users.conversations":
+                return {"channels": []}
+            if method == "search.messages":
+                return {"messages": {"matches": []}}
+            if method == "conversations.history":
+                ch = kwargs.get("channel", "")
+                history_calls.append(ch)
+                if ch.startswith("D"):
+                    return {"messages": [
+                        {"user": "UOTHER", "text": "ping", "ts": "111.111"},
+                    ]}
+                return {"messages": [
+                    {"user": "UOTHER", "text": "msg", "ts": "9999999999.000"},
+                ]}
+            if method == "users.info":
+                return {"user": {"profile": {"real_name": "X"}}}
+            return {}
+
+        with patch("slack_mcp.tools.SlackClient") as MockClient:
+            client_instance = AsyncMock()
+            client_instance.api_call = AsyncMock(side_effect=fake_api_call)
+            MockClient.return_value.__aenter__ = AsyncMock(return_value=client_instance)
+            MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
+
+            result = await fn(mock_ctx, since="1d", max_total=2, format="json")
+
+        data = self._parse_result(result)
+        assert data["channel_activity"] == {}
+        assert "C500" not in history_calls
+        reasons = [e for e in data["summary"]["errors"]
+                   if e.get("channel_id") == "C500" and e.get("reason") == "budget_exceeded"]
+        assert reasons

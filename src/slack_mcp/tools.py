@@ -1830,7 +1830,80 @@ def register_tools(mcp, config: SlackConfig | None = None):
                             "trigger": trigger,
                         })
 
-                channel_activity: dict[str, dict] = {}
+                # Phase 3c: budget check — DMs always go in, then mentions, then channels
+                items_so_far = len(unanswered_dms) + len(unresolved_mentions[:max(0, max_total_clamped - len(unanswered_dms))])
+                budget_remaining_for_channels = max(0, max_total_clamped - items_so_far)
+
+                # Cap channel candidates at MAX_CHANNELS_TO_SCAN, prioritizing starred,
+                # then channels with unresolved mentions, then by membership only.
+                mention_channel_ids = {m["channel_id"] for m in unresolved_mentions}
+                ranked_channels: list[str] = []
+                seen_rank: set[str] = set()
+                for cid in non_dm_ids:
+                    if cid in starred_ch_ids and cid not in seen_rank:
+                        ranked_channels.append(cid)
+                        seen_rank.add(cid)
+                for cid in non_dm_ids:
+                    if cid in mention_channel_ids and cid not in seen_rank:
+                        ranked_channels.append(cid)
+                        seen_rank.add(cid)
+                for cid in non_dm_ids:
+                    if cid not in seen_rank:
+                        ranked_channels.append(cid)
+                        seen_rank.add(cid)
+
+                if len(ranked_channels) > MAX_CHANNELS_TO_SCAN:
+                    ranked_channels = ranked_channels[:MAX_CHANNELS_TO_SCAN]
+
+                # Apply per-call budget for channels (we drop whole channels over budget)
+                scan_channels = ranked_channels[:budget_remaining_for_channels] if budget_remaining_for_channels > 0 else []
+                dropped_for_budget = [c for c in ranked_channels if c not in scan_channels]
+                for cid in dropped_for_budget:
+                    errors.append({
+                        "scope": "channel",
+                        "channel_id": cid,
+                        "reason": "budget_exceeded",
+                    })
+
+                # Phase 3d: fetch history for surviving channels
+                async def _fetch_channel(ch_id: str) -> tuple[str, dict | None]:
+                    async with sem:
+                        try:
+                            data = await _slack_call_with_client(
+                                client, "conversations.history",
+                                channel=ch_id,
+                                oldest=str(since_unix),
+                                limit=str(limit_per_channel_clamped),
+                            )
+                        except Exception as e:
+                            errors.append({"scope": "channel", "channel_id": ch_id, "reason": str(e)})
+                            return ch_id, None
+                        msgs = data.get("messages", [])
+                        truncated = bool(data.get("has_more"))
+                        return ch_id, {"messages": msgs, "truncated": truncated}
+
+                async def _channel_name(ch_id: str) -> tuple[str, str]:
+                    async with sem:
+                        try:
+                            info = await _slack_call_with_client(client, "conversations.info", channel=ch_id)
+                            ch_info = info.get("channel", {})
+                            if ch_info.get("is_im"):
+                                other = ch_info.get("user", "")
+                                if other and other in users:
+                                    return ch_id, f"DM with {users[other]}"
+                                return ch_id, f"DM ({ch_id})"
+                            name = ch_info.get("name") or ch_id
+                            prefix = "" if ch_info.get("is_mpim") else "#"
+                            return ch_id, f"{prefix}{name}"
+                        except Exception:
+                            return ch_id, ch_id
+
+                ch_results = await asyncio.gather(*(_fetch_channel(cid) for cid in scan_channels))
+                channel_activity = {}
+                for ch_id, info in ch_results:
+                    if not info:
+                        continue
+                    channel_activity[ch_id] = info
 
                 all_user_ids: set[str] = set()
                 for d in unanswered_dms:
@@ -1841,6 +1914,12 @@ def register_tools(mcp, config: SlackConfig | None = None):
                     uid = m.get("_author_id")
                     if uid:
                         all_user_ids.add(uid)
+                for info in channel_activity.values():
+                    for msg in info["messages"]:
+                        if msg.get("user"):
+                            all_user_ids.add(msg["user"])
+                        for r in msg.get("reactions", []):
+                            all_user_ids.update(r.get("users", []))
 
                 users = await _resolve_user_names(auth, config, all_user_ids, client=client, cache=usr_cache)
 
@@ -1852,21 +1931,67 @@ def register_tools(mcp, config: SlackConfig | None = None):
                     if uid and uid in users:
                         m["author"] = users[uid]
 
+                # Resolve channel display names (depends on `users` for DM display)
+                name_results = await asyncio.gather(*(_channel_name(cid) for cid in channel_activity.keys()))
+                ch_names = dict(name_results)
+
+                # Format messages for output
+                formatted_activity: dict[str, dict] = {}
+                for ch_id, info in channel_activity.items():
+                    msgs = info["messages"]
+                    if aggregate_threads:
+                        rendered = []
+                        for msg in msgs:
+                            base = {
+                                "ts": msg.get("ts", ""),
+                                "user_id": msg.get("user", ""),
+                                "user_name": users.get(msg.get("user", ""), msg.get("user", "")),
+                                "text": msg.get("text", ""),
+                            }
+                            if msg.get("reply_count", 0) > 0:
+                                base["thread_summary"] = {
+                                    "thread_ts": msg.get("thread_ts") or msg.get("ts", ""),
+                                    "reply_count": msg.get("reply_count", 0),
+                                    "last_reply_ts": msg.get("latest_reply", ""),
+                                    "participants": msg.get("reply_users", []),
+                                }
+                            rendered.append(base)
+                    else:
+                        rendered = _format_messages_json(msgs, users)
+                    formatted_activity[ch_id] = {
+                        "name": ch_names.get(ch_id, ch_id),
+                        "messages": rendered,
+                        "truncated": info["truncated"],
+                    }
+                channel_activity = formatted_activity
+
+                # Apply max_total cap to mentions if needed (DMs are uncapped)
+                capped_mentions = unresolved_mentions
+                budget_for_mentions = max(0, max_total_clamped - len(unanswered_dms))
+                if len(capped_mentions) > budget_for_mentions:
+                    capped_mentions = capped_mentions[:budget_for_mentions]
+
+                truncated_channels = [
+                    cid for cid, info in channel_activity.items() if info.get("truncated")
+                ]
+
+                items_returned = (
+                    len(unanswered_dms) + len(capped_mentions) + len(channel_activity)
+                )
+
             payload = {
                 "since": str(int(since_unix)),
                 "scan_timestamp": int(time.time()),
                 "my_user_id": my_user_id,
                 "unanswered_dms": unanswered_dms,
-                "unresolved_mentions": unresolved_mentions,
+                "unresolved_mentions": capped_mentions,
                 "channel_activity": channel_activity,
                 "summary": {
-                    "channels_scanned": len(non_dm_ids),
+                    "channels_scanned": len(scan_channels),
                     "channels_with_activity": len(channel_activity),
-                    "items_returned": (
-                        len(unanswered_dms) + len(unresolved_mentions) + len(channel_activity)
-                    ),
+                    "items_returned": items_returned,
                     "items_capped_at": max_total_clamped,
-                    "truncated_channels": [],
+                    "truncated_channels": truncated_channels,
                     "errors": errors,
                 },
             }
