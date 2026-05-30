@@ -122,6 +122,11 @@ def _format_ts_date(ts: float) -> str:
 
 _NAMED_REACTIONS = {"white_check_mark", "heavy_check_mark", "+1", "thumbsup"}
 
+# slack_catch_up tuning
+MAX_MENTIONS_TO_RESOLVE = 100
+MAX_CHANNELS_TO_SCAN = 50
+CATCH_UP_SEMAPHORE = 5
+
 
 def _format_attachments(attachments: list[dict]) -> str:
     """Format Slack message attachments (forwarded messages, link unfurls, etc.)."""
@@ -1539,6 +1544,32 @@ def register_tools(mcp, config: SlackConfig | None = None):
             return _wrap_untrusted(_json.dumps(payload, indent=2))
 
         return await track_tool_call("slack_unreads", _run())
+
+    @_tool("slack_catch_up",
+        annotations={"readOnlyHint": True, "openWorldHint": True},
+        meta={"anthropic/alwaysLoad": True, "anthropic/searchHint": "what did I miss on Slack since X — DMs, mentions, channel activity"},
+    )
+    async def slack_catch_up(
+        ctx: Context,
+        since: Annotated[str, "Time floor — Unix timestamp or shorthand: 1d, 2w, 3h, 1m"],
+        limit_per_channel: Annotated[int, "Max messages per channel in activity section (1-100)"] = 15,
+        max_total: Annotated[int, "Cap on total items returned across sections (1-500)"] = 50,
+        aggregate_threads: Annotated[bool, "If true, thread parents return summary instead of inline replies"] = False,
+        format: Annotated[str, "Output format: 'markdown' (default) or 'json'"] = "markdown",
+    ) -> str:
+        """Catch up on Slack since a given time.
+
+        Returns prioritized sections: unanswered DMs, unresolved @-mentions
+        (including @channel and @here), and recent channel activity in starred +
+        unread channels. Composes search.messages, conversations.history, and
+        thread-resolution into one call.
+        """
+        async def _run() -> str:
+            if not since:
+                raise ToolError("`since` is required (e.g., '1d', '2w', or a Unix timestamp).")
+            raise ToolError("not implemented")
+
+        return await track_tool_call("slack_catch_up", _run())
 
     @_tool("slack_mark_read",
         annotations={"destructiveHint": True, "openWorldHint": True},

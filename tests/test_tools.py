@@ -536,3 +536,20 @@ class TestSlackMentionStatus:
         data = self._parse_result(result)
         assert data[0]["status"] == "unresolved"
         assert "error" in data[0]
+
+
+class TestSlackCatchUp:
+    """Test the catch_up tool."""
+
+    def _parse_result(self, raw: str) -> dict:
+        return json.loads(
+            raw.split("[BEGIN UNTRUSTED CONTENT FROM Slack]\n")[1]
+            .split("\n[END UNTRUSTED CONTENT")[0]
+        )
+
+    async def test_missing_since_raises(self, mock_ctx):
+        tools = _capture_tools()
+        fn = tools["slack_catch_up"]
+
+        with pytest.raises(ToolError, match="since"):
+            await fn(mock_ctx, since="")
