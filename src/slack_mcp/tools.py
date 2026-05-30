@@ -1582,7 +1582,136 @@ def register_tools(mcp, config: SlackConfig | None = None):
         async def _run() -> str:
             if not since:
                 raise ToolError("`since` is required (e.g., '1d', '2w', or a Unix timestamp).")
-            raise ToolError("not implemented")
+
+            auth, config = _get_deps(ctx)
+            cb = _get_cb(ctx)
+            _, usr_cache = _get_caches(ctx)
+
+            parsed_since = _parse_time_limit(since)
+            if not parsed_since:
+                raise ToolError(f"Could not parse `since`: {since!r}")
+            try:
+                since_unix = float(parsed_since)
+            except ValueError:
+                raise ToolError(f"`since` did not resolve to a numeric timestamp: {parsed_since!r}")
+
+            search_date = _catch_up_search_date(parsed_since)
+            limit_per_channel_clamped = _clamp(limit_per_channel, 1, 100)
+            max_total_clamped = _clamp(max_total, 1, 500)
+
+            xoxc, d_cookie = auth.get_credentials()
+            sem = asyncio.Semaphore(CATCH_UP_SEMAPHORE)
+
+            errors: list[dict] = []
+
+            async with SlackClient(config.base_url, xoxc, d_cookie, cb=cb) as client:
+                async def _safe(coro, on_error_scope: str, on_error_extra: dict | None = None):
+                    try:
+                        return await coro
+                    except Exception as e:
+                        entry = {"scope": on_error_scope, "reason": str(e)}
+                        if on_error_extra:
+                            entry.update(on_error_extra)
+                        errors.append(entry)
+                        return None
+
+                async def _auth_test():
+                    async with sem:
+                        return await _slack_call_with_client(client, "auth.test")
+
+                async def _stars():
+                    async with sem:
+                        return await _slack_call_with_client(client, "stars.list", limit="100")
+
+                async def _unreads():
+                    async with sem:
+                        return await _slack_call_with_client(
+                            client, "users.conversations",
+                            types="im,mpim,public_channel,private_channel",
+                            exclude_archived="true", limit="200",
+                        )
+
+                async def _search(query: str):
+                    async with sem:
+                        return await _slack_call_with_client(
+                            client, "search.messages",
+                            query=query, count="100", sort="timestamp",
+                        )
+
+                auth_data, stars_data, unreads_data, s_direct, s_channel, s_here = await asyncio.gather(
+                    _safe(_auth_test(), "discovery", {"step": "auth.test"}),
+                    _safe(_stars(), "discovery", {"step": "stars.list"}),
+                    _safe(_unreads(), "discovery", {"step": "users.conversations"}),
+                    _safe(_search(f"to:me after:{search_date}"), "mentions", {"query": "to:me"}),
+                    _safe(_search(f"@channel after:{search_date}"), "mentions", {"query": "@channel"}),
+                    _safe(_search(f"@here after:{search_date}"), "mentions", {"query": "@here"}),
+                )
+
+                if not auth_data or "user_id" not in auth_data:
+                    raise ToolError("auth.test failed — cannot determine current user.")
+                my_user_id = auth_data["user_id"]
+
+                # Stars / unreads results are used in later tasks; for now just record empties.
+                starred_ch_ids: set[str] = set()
+                starred_dm_ids: set[str] = set()
+                if stars_data:
+                    for item in stars_data.get("items", []):
+                        t = item.get("type")
+                        ch = item.get("channel") if isinstance(item.get("channel"), dict) else {}
+                        cid = ch.get("id") if isinstance(ch, dict) else None
+                        if not cid:
+                            continue
+                        if t == "im":
+                            starred_dm_ids.add(cid)
+                        elif t in ("channel", "group", "mpim"):
+                            starred_ch_ids.add(cid)
+
+                unread_ch_ids: set[str] = set()
+                unread_dm_ids: set[str] = set()
+                if unreads_data:
+                    for ch in unreads_data.get("channels", []):
+                        if ch.get("unread_count", 0) <= 0:
+                            continue
+                        cid = ch.get("id", "")
+                        if not cid:
+                            continue
+                        if ch.get("is_im"):
+                            unread_dm_ids.add(cid)
+                        else:
+                            unread_ch_ids.add(cid)
+
+                dm_ids: list[str] = sorted(starred_dm_ids | unread_dm_ids)
+                non_dm_ids: list[str] = sorted(starred_ch_ids | unread_ch_ids)
+
+                # Phases 2-4 land in later tasks; stub the result for now.
+                unanswered_dms: list[dict] = []
+                unresolved_mentions: list[dict] = []
+                channel_activity: dict[str, dict] = {}
+
+                users = await _resolve_user_names(auth, config, set(), client=client, cache=usr_cache)
+
+            payload = {
+                "since": str(int(since_unix)),
+                "scan_timestamp": int(time.time()),
+                "my_user_id": my_user_id,
+                "unanswered_dms": unanswered_dms,
+                "unresolved_mentions": unresolved_mentions,
+                "channel_activity": channel_activity,
+                "summary": {
+                    "channels_scanned": len(non_dm_ids),
+                    "channels_with_activity": len(channel_activity),
+                    "items_returned": (
+                        len(unanswered_dms) + len(unresolved_mentions) + len(channel_activity)
+                    ),
+                    "items_capped_at": max_total_clamped,
+                    "truncated_channels": [],
+                    "errors": errors,
+                },
+            }
+
+            if format == "json":
+                return _wrap_untrusted(_json.dumps(payload, indent=2))
+            return _wrap_untrusted(_format_catch_up_markdown(payload, since_unix))
 
         return await track_tool_call("slack_catch_up", _run())
 
@@ -1675,6 +1804,62 @@ def register_tools(mcp, config: SlackConfig | None = None):
             return f"Removed :{name}: from message {channel}/{timestamp}."
 
         return await track_tool_call("slack_remove_reaction", _run())
+
+
+
+def _format_catch_up_markdown(payload: dict, since_unix: float) -> str:
+    """Render a catch-up payload as markdown."""
+    parts = [f"## Catch-up since {_format_ts_date(since_unix)}\n"]
+
+    dms = payload.get("unanswered_dms", [])
+    parts.append(f"### Unanswered DMs ({len(dms)})")
+    if dms:
+        for dm in dms:
+            parts.append(
+                f"- **{dm['person']}**: {dm.get('last_message', '')[:200]} "
+                f"`({dm['channel_id']} | ts: {dm['ts']})`"
+            )
+    else:
+        parts.append("_All caught up._")
+    parts.append("")
+
+    ms = payload.get("unresolved_mentions", [])
+    parts.append(f"### Unresolved Mentions ({len(ms)})")
+    if ms:
+        for m in ms:
+            trigger = m.get("trigger", "direct")
+            tag = "@channel" if trigger == "channel" else ("@here" if trigger == "here" else "direct")
+            parts.append(
+                f"- **{m['author']}** in **{m.get('channel_name','')}** [{tag}]: "
+                f"{m.get('text','')[:300]} `(channel: {m['channel_id']} | ts: {m['ts']})`"
+            )
+    else:
+        parts.append("_No pending requests._")
+    parts.append("")
+
+    activity = payload.get("channel_activity", {})
+    parts.append(f"### Channel Activity ({len(activity)} channels active)")
+    for ch_id, info in activity.items():
+        flag = " [truncated]" if info.get("truncated") else ""
+        parts.append(f"#### {info.get('name', ch_id)} ({len(info.get('messages', []))} messages){flag}")
+        for msg in info.get("messages", []):
+            user = msg.get("user_name") or msg.get("user_id") or "unknown"
+            text = msg.get("text", "")[:300]
+            parts.append(f"- **{user}**: {text}")
+        parts.append("")
+
+    summary = payload.get("summary", {})
+    parts.append("### Summary")
+    parts.append(f"- Channels scanned: {summary.get('channels_scanned', 0)} / "
+                 f"with activity: {summary.get('channels_with_activity', 0)}")
+    parts.append(f"- Items returned: {summary.get('items_returned', 0)} "
+                 f"(capped at {summary.get('items_capped_at', 0)})")
+    if summary.get("truncated_channels"):
+        parts.append(f"- Truncated channels: {', '.join(summary['truncated_channels'])}")
+    if summary.get("errors"):
+        parts.append(f"- Errors: {len(summary['errors'])}")
+
+    return "\n".join(parts)
 
 
 # --- Helpers ---

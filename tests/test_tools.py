@@ -553,3 +553,35 @@ class TestSlackCatchUp:
 
         with pytest.raises(ToolError, match="since"):
             await fn(mock_ctx, since="")
+
+    async def test_empty_workspace_returns_empty_sections(self, mock_ctx):
+        tools = _capture_tools()
+        fn = tools["slack_catch_up"]
+        auth = mock_ctx.request_context.lifespan_context["auth"]
+        auth.get_credentials.return_value = ("xoxc-test", "d-cookie-test")
+
+        async def fake_api_call(method, **kwargs):
+            if method == "auth.test":
+                return {"user_id": "USELF"}
+            if method == "stars.list":
+                return {"items": []}
+            if method == "users.conversations":
+                return {"channels": []}
+            if method == "search.messages":
+                return {"messages": {"matches": [], "total": 0}}
+            return {}
+
+        with patch("slack_mcp.tools.SlackClient") as MockClient:
+            client_instance = AsyncMock()
+            client_instance.api_call = AsyncMock(side_effect=fake_api_call)
+            MockClient.return_value.__aenter__ = AsyncMock(return_value=client_instance)
+            MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
+
+            result = await fn(mock_ctx, since="1d", format="json")
+
+        data = self._parse_result(result)
+        assert data["my_user_id"] == "USELF"
+        assert data["unanswered_dms"] == []
+        assert data["unresolved_mentions"] == []
+        assert data["channel_activity"] == {}
+        assert data["summary"]["channels_scanned"] == 0
