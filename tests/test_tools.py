@@ -904,6 +904,76 @@ class TestSlackCatchUp:
         assert data["channel_activity"]["C100"]["truncated"] is True
         assert "C100" in data["summary"]["truncated_channels"]
 
+    async def test_markdown_format_default(self, mock_ctx):
+        tools = _capture_tools()
+        fn = tools["slack_catch_up"]
+        auth = mock_ctx.request_context.lifespan_context["auth"]
+        auth.get_credentials.return_value = ("xoxc-test", "d-cookie-test")
+
+        async def fake_api_call(method, **kwargs):
+            if method == "auth.test":
+                return {"user_id": "USELF"}
+            if method in ("stars.list", "users.conversations", "search.messages"):
+                return {"items": [], "channels": [], "messages": {"matches": []}}
+            return {}
+
+        with patch("slack_mcp.tools.SlackClient") as MockClient:
+            client_instance = AsyncMock()
+            client_instance.api_call = AsyncMock(side_effect=fake_api_call)
+            MockClient.return_value.__aenter__ = AsyncMock(return_value=client_instance)
+            MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
+
+            result = await fn(mock_ctx, since="1d")
+
+        assert "[BEGIN UNTRUSTED CONTENT FROM Slack]" in result
+        assert "## Catch-up since" in result
+        assert "### Unanswered DMs" in result
+        assert "### Unresolved Mentions" in result
+        assert "### Channel Activity" in result
+        assert "### Summary" in result
+
+    async def test_aggregate_threads_returns_summary(self, mock_ctx):
+        tools = _capture_tools()
+        fn = tools["slack_catch_up"]
+        auth = mock_ctx.request_context.lifespan_context["auth"]
+        auth.get_credentials.return_value = ("xoxc-test", "d-cookie-test")
+
+        async def fake_api_call(method, **kwargs):
+            if method == "auth.test":
+                return {"user_id": "USELF"}
+            if method == "stars.list":
+                return {"items": [
+                    {"type": "channel", "channel": {"id": "C100", "name": "eng"}},
+                ]}
+            if method == "users.conversations":
+                return {"channels": []}
+            if method == "search.messages":
+                return {"messages": {"matches": []}}
+            if method == "conversations.history":
+                return {"messages": [
+                    {"user": "UOTHER", "text": "thread parent", "ts": "100.0",
+                     "reply_count": 5, "thread_ts": "100.0",
+                     "latest_reply": "150.0",
+                     "reply_users": ["U1", "U2", "U3"]},
+                ], "has_more": False}
+            if method == "conversations.info":
+                return {"channel": {"name": "eng"}}
+            return {}
+
+        with patch("slack_mcp.tools.SlackClient") as MockClient:
+            client_instance = AsyncMock()
+            client_instance.api_call = AsyncMock(side_effect=fake_api_call)
+            MockClient.return_value.__aenter__ = AsyncMock(return_value=client_instance)
+            MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
+
+            result = await fn(mock_ctx, since="1d", aggregate_threads=True, format="json")
+
+        data = self._parse_result(result)
+        msg = data["channel_activity"]["C100"]["messages"][0]
+        assert msg["thread_summary"]["reply_count"] == 5
+        assert msg["thread_summary"]["last_reply_ts"] == "150.0"
+        assert msg["thread_summary"]["participants"] == ["U1", "U2", "U3"]
+
     async def test_max_total_short_circuits_channel_fetch(self, mock_ctx):
         tools = _capture_tools()
         fn = tools["slack_catch_up"]
