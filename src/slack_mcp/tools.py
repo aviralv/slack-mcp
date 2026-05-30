@@ -1711,13 +1711,134 @@ def register_tools(mcp, config: SlackConfig | None = None):
                 dm_results = await asyncio.gather(*(_check_dm(cid) for cid in dm_ids))
                 unanswered_dms = [d for d in dm_results if d]
 
-                # Phases 2, 3b-3d land in later tasks; stub the remaining results for now.
-                unresolved_mentions: list[dict] = []
+                # Phase 2: collect mention candidates from the 3 search results
+                def _candidates_from(search_result: dict | None, trigger: str) -> list[dict]:
+                    if not search_result:
+                        return []
+                    out = []
+                    for m in search_result.get("messages", {}).get("matches", []):
+                        ch = m.get("channel", {}) or {}
+                        cid = ch.get("id")
+                        ts = m.get("ts")
+                        if not cid or not ts:
+                            continue
+                        try:
+                            if float(ts) < since_unix:
+                                continue
+                        except ValueError:
+                            continue
+                        out.append({
+                            "channel_id": cid,
+                            "channel_name": f"#{ch.get('name')}" if ch.get("name") else cid,
+                            "ts": ts,
+                            "thread_ts": m.get("thread_ts") or ts,
+                            "author_id": m.get("user", "") or "",
+                            "author_username": m.get("username", "") or "",
+                            "text": m.get("text", "") or "",
+                            "trigger": trigger,
+                        })
+                    return out
+
+                candidates = (
+                    _candidates_from(s_direct, "direct")
+                    + _candidates_from(s_channel, "channel")
+                    + _candidates_from(s_here, "here")
+                )
+
+                # Dedupe by (channel, ts); precedence: direct > channel > here
+                precedence = {"direct": 0, "channel": 1, "here": 2}
+                by_key: dict[tuple[str, str], dict] = {}
+                for c in candidates:
+                    key = (c["channel_id"], c["ts"])
+                    existing = by_key.get(key)
+                    if existing is None or precedence[c["trigger"]] < precedence[existing["trigger"]]:
+                        by_key[key] = c
+
+                deduped = sorted(by_key.values(), key=lambda c: float(c["ts"]), reverse=True)
+                if len(deduped) > MAX_MENTIONS_TO_RESOLVE:
+                    deduped = deduped[:MAX_MENTIONS_TO_RESOLVE]
+
+                # Group candidates by (channel, thread_ts) — one replies-call per thread
+                thread_groups: dict[tuple[str, str], list[dict]] = {}
+                for c in deduped:
+                    thread_groups.setdefault((c["channel_id"], c["thread_ts"]), []).append(c)
+
+                async def _resolve_thread(ch_id: str, thread_ts: str) -> tuple[tuple[str, str], list[dict] | None]:
+                    async with sem:
+                        try:
+                            data = await _slack_call_with_client(
+                                client, "conversations.replies",
+                                channel=ch_id, ts=thread_ts, limit="50",
+                            )
+                        except Exception as e:
+                            errors.append({
+                                "scope": "mentions",
+                                "channel_id": ch_id,
+                                "thread_ts": thread_ts,
+                                "reason": str(e),
+                            })
+                            return (ch_id, thread_ts), None
+                        return (ch_id, thread_ts), data.get("messages", [])
+
+                thread_resolutions = await asyncio.gather(
+                    *(_resolve_thread(cid, tts) for (cid, tts) in thread_groups.keys())
+                )
+                thread_msgs_by_key: dict[tuple[str, str], list[dict]] = {
+                    k: v for k, v in thread_resolutions if v is not None
+                }
+
+                unresolved_mentions = []
+                for (ch_id, thread_ts), group in thread_groups.items():
+                    thread_msgs = thread_msgs_by_key.get((ch_id, thread_ts))
+                    if thread_msgs is None:
+                        continue
+
+                    engaged = False
+                    for tm in thread_msgs:
+                        if tm.get("user") == my_user_id:
+                            engaged = True
+                            break
+                        for r in tm.get("reactions", []):
+                            if r.get("name") in _NAMED_REACTIONS and my_user_id in r.get("users", []):
+                                engaged = True
+                                break
+                        if engaged:
+                            break
+                    if engaged:
+                        continue
+
+                    parent = thread_msgs[0] if thread_msgs else {}
+                    parent_text = parent.get("text", "") or ""
+
+                    for c in group:
+                        trigger = c["trigger"]
+                        still_present = (
+                            (trigger == "direct" and f"<@{my_user_id}>" in parent_text) or
+                            (trigger == "channel" and "<!channel>" in parent_text) or
+                            (trigger == "here" and "<!here>" in parent_text)
+                        )
+                        if not still_present:
+                            continue
+                        unresolved_mentions.append({
+                            "channel_id": c["channel_id"],
+                            "channel_name": c["channel_name"],
+                            "_author_id": c["author_id"],
+                            "author": c["author_username"] or c["author_id"],
+                            "text": c["text"],
+                            "ts": c["ts"],
+                            "thread_ts": c["thread_ts"],
+                            "trigger": trigger,
+                        })
+
                 channel_activity: dict[str, dict] = {}
 
                 all_user_ids: set[str] = set()
                 for d in unanswered_dms:
                     uid = d.get("_last_user_id")
+                    if uid:
+                        all_user_ids.add(uid)
+                for m in unresolved_mentions:
+                    uid = m.get("_author_id")
                     if uid:
                         all_user_ids.add(uid)
 
@@ -1726,6 +1847,10 @@ def register_tools(mcp, config: SlackConfig | None = None):
                 for d in unanswered_dms:
                     uid = d.pop("_last_user_id", "")
                     d["person"] = users.get(uid, uid)
+                for m in unresolved_mentions:
+                    uid = m.pop("_author_id", "")
+                    if uid and uid in users:
+                        m["author"] = users[uid]
 
             payload = {
                 "since": str(int(since_unix)),
