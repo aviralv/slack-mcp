@@ -104,6 +104,21 @@ def _parse_time_limit(value: str | None) -> str | None:
     return value
 
 
+def _catch_up_search_date(since_unix_ts: str) -> str:
+    """Format a Unix timestamp as YYYY-MM-DD for Slack's `after:` operator.
+
+    Slack's `after:` is exclusive and date-granular. We subtract 1 day so
+    the search returns messages from the requested moment. Precise filtering
+    happens later via numeric ts comparison.
+    """
+    ts = float(since_unix_ts)
+    dt = datetime.fromtimestamp(ts)
+    # Pad one day backward to avoid `after:` exclusive boundary cutting off
+    # messages on the boundary date.
+    from datetime import timedelta
+    return (dt - timedelta(days=1)).strftime("%Y-%m-%d")
+
+
 def _format_ts(ts: str) -> str:
     """Convert a Slack Unix timestamp to local HH:MM."""
     try:

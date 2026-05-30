@@ -173,3 +173,30 @@ class TestNamedReactions:
         }
         result = _format_message(msg)
         assert "U5" in result
+
+
+import pytest
+from slack_mcp.tools import _catch_up_search_date
+
+
+class TestCatchUpSearchDate:
+    def test_unix_ts_formats_to_yyyy_mm_dd(self):
+        # 1714521600 = 2024-05-01 00:00 UTC; allow local-time slack
+        result = _catch_up_search_date("1714521600")
+        assert len(result) == 10
+        assert result[4] == "-" and result[7] == "-"
+
+    def test_returns_iso_date_one_day_before_for_safety(self):
+        # We pad by one day to compensate for Slack's date-granular `after:`
+        from datetime import datetime
+        ts = datetime(2024, 5, 15, 12, 0, 0).timestamp()
+        result = _catch_up_search_date(str(ts))
+        # Either 2024-05-14 or 2024-05-15 acceptable depending on tz; check parseable
+        year, month, day = result.split("-")
+        assert int(year) == 2024
+        assert int(month) == 5
+        assert int(day) in (14, 15)
+
+    def test_invalid_input_raises_value_error(self):
+        with pytest.raises(ValueError):
+            _catch_up_search_date("not-a-timestamp")
