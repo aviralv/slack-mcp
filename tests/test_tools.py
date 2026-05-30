@@ -585,3 +585,77 @@ class TestSlackCatchUp:
         assert data["unresolved_mentions"] == []
         assert data["channel_activity"] == {}
         assert data["summary"]["channels_scanned"] == 0
+
+    async def test_unanswered_dm_surfaced(self, mock_ctx):
+        tools = _capture_tools()
+        fn = tools["slack_catch_up"]
+        auth = mock_ctx.request_context.lifespan_context["auth"]
+        auth.get_credentials.return_value = ("xoxc-test", "d-cookie-test")
+
+        async def fake_api_call(method, **kwargs):
+            if method == "auth.test":
+                return {"user_id": "USELF"}
+            if method == "stars.list":
+                return {"items": [
+                    {"type": "im", "channel": {"id": "D001", "user": "UOTHER"}},
+                ]}
+            if method == "users.conversations":
+                return {"channels": []}
+            if method == "search.messages":
+                return {"messages": {"matches": []}}
+            if method == "conversations.history" and kwargs.get("channel") == "D001":
+                return {"messages": [
+                    {"user": "UOTHER", "text": "You there?", "ts": "111.111"},
+                ]}
+            if method == "users.info":
+                return {"user": {"profile": {"real_name": "Other Person"}}}
+            return {}
+
+        with patch("slack_mcp.tools.SlackClient") as MockClient:
+            client_instance = AsyncMock()
+            client_instance.api_call = AsyncMock(side_effect=fake_api_call)
+            MockClient.return_value.__aenter__ = AsyncMock(return_value=client_instance)
+            MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
+
+            result = await fn(mock_ctx, since="1d", format="json")
+
+        data = self._parse_result(result)
+        assert len(data["unanswered_dms"]) == 1
+        dm = data["unanswered_dms"][0]
+        assert dm["channel_id"] == "D001"
+        assert dm["person"] == "Other Person"
+        assert dm["ts"] == "111.111"
+
+    async def test_replied_dm_not_surfaced(self, mock_ctx):
+        tools = _capture_tools()
+        fn = tools["slack_catch_up"]
+        auth = mock_ctx.request_context.lifespan_context["auth"]
+        auth.get_credentials.return_value = ("xoxc-test", "d-cookie-test")
+
+        async def fake_api_call(method, **kwargs):
+            if method == "auth.test":
+                return {"user_id": "USELF"}
+            if method == "stars.list":
+                return {"items": [
+                    {"type": "im", "channel": {"id": "D002", "user": "UOTHER"}},
+                ]}
+            if method == "users.conversations":
+                return {"channels": []}
+            if method == "search.messages":
+                return {"messages": {"matches": []}}
+            if method == "conversations.history":
+                return {"messages": [
+                    {"user": "USELF", "text": "Got it", "ts": "222.222"},
+                ]}
+            return {}
+
+        with patch("slack_mcp.tools.SlackClient") as MockClient:
+            client_instance = AsyncMock()
+            client_instance.api_call = AsyncMock(side_effect=fake_api_call)
+            MockClient.return_value.__aenter__ = AsyncMock(return_value=client_instance)
+            MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
+
+            result = await fn(mock_ctx, since="1d", format="json")
+
+        data = self._parse_result(result)
+        assert data["unanswered_dms"] == []

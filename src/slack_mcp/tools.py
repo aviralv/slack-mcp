@@ -1683,12 +1683,49 @@ def register_tools(mcp, config: SlackConfig | None = None):
                 dm_ids: list[str] = sorted(starred_dm_ids | unread_dm_ids)
                 non_dm_ids: list[str] = sorted(starred_ch_ids | unread_ch_ids)
 
-                # Phases 2-4 land in later tasks; stub the result for now.
-                unanswered_dms: list[dict] = []
+                # Phase 3a: check DMs for last-sender — surface unanswered ones.
+                async def _check_dm(ch_id: str) -> dict | None:
+                    async with sem:
+                        try:
+                            data = await _slack_call_with_client(
+                                client, "conversations.history",
+                                channel=ch_id, limit="2",
+                            )
+                        except Exception as e:
+                            errors.append({"scope": "channel", "channel_id": ch_id, "reason": str(e)})
+                            return None
+                        msgs = data.get("messages", [])
+                        if not msgs:
+                            return None
+                        last = msgs[0]
+                        last_user = last.get("user", "")
+                        if last_user == my_user_id or not last_user:
+                            return None
+                        return {
+                            "channel_id": ch_id,
+                            "_last_user_id": last_user,
+                            "last_message": last.get("text", "")[:300],
+                            "ts": last.get("ts", ""),
+                        }
+
+                dm_results = await asyncio.gather(*(_check_dm(cid) for cid in dm_ids))
+                unanswered_dms = [d for d in dm_results if d]
+
+                # Phases 2, 3b-3d land in later tasks; stub the remaining results for now.
                 unresolved_mentions: list[dict] = []
                 channel_activity: dict[str, dict] = {}
 
-                users = await _resolve_user_names(auth, config, set(), client=client, cache=usr_cache)
+                all_user_ids: set[str] = set()
+                for d in unanswered_dms:
+                    uid = d.get("_last_user_id")
+                    if uid:
+                        all_user_ids.add(uid)
+
+                users = await _resolve_user_names(auth, config, all_user_ids, client=client, cache=usr_cache)
+
+                for d in unanswered_dms:
+                    uid = d.pop("_last_user_id", "")
+                    d["person"] = users.get(uid, uid)
 
             payload = {
                 "since": str(int(since_unix)),
