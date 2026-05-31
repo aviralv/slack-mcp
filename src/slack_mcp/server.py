@@ -65,6 +65,8 @@ mcp = FastMCP(
         "without oldest filter — use instead of batch_history for DM triage\n"
         "- slack_unreads: List channels/DMs with unread messages, prioritized "
         "(DMs > group DMs > channels)\n"
+        "- slack_catch_up: 'What did I miss since X?' — composes DMs, "
+        "@-mentions (incl. @channel/@here), and channel activity in one call\n"
         "- slack_mark_read: Mark a channel as read up to a timestamp "
         "(disabled by default, set SLACK_MCP_MARK_READ_TOOL=true)\n"
         "- slack_add_reaction: Add emoji reaction to a message "

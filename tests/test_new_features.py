@@ -154,6 +154,7 @@ class TestToolGating:
 
         register_tools(mock_mcp, config=None)
 
-        assert len(registered) == 18
+        assert len(registered) == 19
         assert "slack_search" in registered
         assert "slack_add_reaction" in registered
+        assert "slack_catch_up" in registered
