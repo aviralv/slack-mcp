@@ -85,23 +85,51 @@ def _clamp(value: int, lo: int = 1, hi: int = 100) -> int:
     return max(lo, min(hi, value))
 
 
-_TIME_RE = re.compile(r"^(\d+)([hdwm])$", re.IGNORECASE)
-_TIME_MULTIPLIERS = {"h": 3600, "d": 86400, "w": 604800, "m": 2592000}
+# Time-shorthand grammar.
+#
+# Multi-char units come first so the regex matches them before falling
+# through to single-char units. The bare 'm' suffix is intentionally
+# excluded — it's ambiguous (minutes vs. months) and gets a dedicated
+# error path in _parse_time_limit. Use 'min' or 'mo' explicitly.
+_TIME_RE = re.compile(r"^(\d+)(min|mo|[hdw])$", re.IGNORECASE)
+_BARE_M_RE = re.compile(r"^(\d+)m$", re.IGNORECASE)
+_TIME_MULTIPLIERS = {
+    "min": 60,
+    "h": 3600,
+    "d": 86400,
+    "w": 604800,
+    "mo": 30 * 86400,  # 30 days per month — same convention as the legacy 'm' meant
+}
 
 
 def _parse_time_limit(value: str | None) -> str | None:
-    """Convert human-readable durations (1d, 2w, 3h, 1m) to Unix timestamps.
+    """Convert human-readable durations to Unix timestamps.
 
-    Raw Unix timestamps and None pass through unchanged.
+    Accepted units: ``min`` (minutes), ``h`` (hours), ``d`` (days), ``w``
+    (weeks), ``mo`` (months, 30 days). Raw Unix timestamps and ``None``
+    pass through unchanged.
+
+    The bare suffix ``m`` is rejected with a clear error — it's a
+    documented footgun (issue #8). Users and LLMs read ``1m`` as
+    minutes; the original implementation read it as 1 month, leading
+    to vastly larger windows than intended. Use ``1min`` or ``1mo``.
     """
     if not value:
         return value
-    match = _TIME_RE.match(value.strip())
+    stripped = value.strip()
+    match = _TIME_RE.match(stripped)
     if match:
         amount = int(match.group(1))
         unit = match.group(2).lower()
         delta = amount * _TIME_MULTIPLIERS[unit]
         return str(time.time() - delta)
+    # Detect the ambiguous bare 'm' suffix and fail loudly.
+    if _BARE_M_RE.match(stripped):
+        raise ValueError(
+            f"Ambiguous time unit in {value!r}: bare 'm' could mean minutes "
+            "or months. Use 'min' for minutes (e.g. '5min') or 'mo' for "
+            "months (e.g. '2mo')."
+        )
     return value
 
 

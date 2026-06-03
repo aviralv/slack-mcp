@@ -200,3 +200,72 @@ class TestCatchUpSearchDate:
     def test_invalid_input_raises_value_error(self):
         with pytest.raises(ValueError):
             _catch_up_search_date("not-a-timestamp")
+
+
+import time as _time
+import pytest
+
+from slack_mcp.intent._helpers import _parse_time_limit
+
+
+class TestParseTimeLimit:
+    """Test the time-shorthand parser used by every since/oldest/latest field.
+
+    Regression: '1m' used to mean 1 month (~30 days). Users (and LLMs) read
+    'm' as minutes by default, leading to wildly larger windows than
+    intended. Fix: require explicit 'min' or 'mo'; reject bare 'm' with a
+    clear error.
+    """
+
+    def test_none_passthrough(self):
+        assert _parse_time_limit(None) is None
+
+    def test_empty_string_passthrough(self):
+        assert _parse_time_limit("") == ""
+
+    def test_unix_timestamp_passthrough(self):
+        # Raw timestamps not matching the regex pass through unchanged
+        assert _parse_time_limit("1700000000") == "1700000000"
+        assert _parse_time_limit("1700000000.123456") == "1700000000.123456"
+
+    def test_hours_unchanged(self):
+        result = _parse_time_limit("3h")
+        # Should be ~now - 3*3600
+        assert float(result) == pytest.approx(_time.time() - 3 * 3600, abs=2)
+
+    def test_days_unchanged(self):
+        result = _parse_time_limit("2d")
+        assert float(result) == pytest.approx(_time.time() - 2 * 86400, abs=2)
+
+    def test_weeks_unchanged(self):
+        result = _parse_time_limit("1w")
+        assert float(result) == pytest.approx(_time.time() - 604800, abs=2)
+
+    def test_minutes_explicit(self):
+        result = _parse_time_limit("5min")
+        assert float(result) == pytest.approx(_time.time() - 5 * 60, abs=2)
+
+    def test_minutes_single(self):
+        result = _parse_time_limit("1min")
+        assert float(result) == pytest.approx(_time.time() - 60, abs=2)
+
+    def test_months_explicit(self):
+        result = _parse_time_limit("2mo")
+        # 30 days per month
+        assert float(result) == pytest.approx(_time.time() - 2 * 30 * 86400, abs=2)
+
+    def test_bare_m_rejected_as_ambiguous(self):
+        """'1m' must NOT silently mean months. Reject with a clear error."""
+        with pytest.raises(ValueError) as e:
+            _parse_time_limit("1m")
+        msg = str(e.value).lower()
+        assert "ambiguous" in msg or "min" in msg or "mo" in msg
+
+    def test_bare_10m_rejected(self):
+        with pytest.raises(ValueError):
+            _parse_time_limit("10m")
+
+    def test_unknown_unit_passes_through(self):
+        # Other strings (not matching the regex) pass through unchanged —
+        # this is how Unix timestamps survive
+        assert _parse_time_limit("abc") == "abc"

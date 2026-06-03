@@ -1212,7 +1212,7 @@ def register_reads(mcp: FastMCP) -> None:
         payload: Annotated[
             SlackCatchUpPayload,
             "What did I miss since X? Composes DMs, @-mentions (incl. @channel/@here), "
-            "and channel activity. Required: since (1d, 2w, 3h, 1m, or Unix ts). "
+            "and channel activity. Required: since (1d, 2w, 3h, 1mo, or Unix ts). "
             "Optional: limit_per_channel (1-100), max_total (1-500), aggregate_threads, "
             "format ('markdown' | 'json').",
         ],
