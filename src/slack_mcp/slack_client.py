@@ -71,8 +71,21 @@ class SlackClient:
     async def download(self, url: str) -> bytes:
         """GET a URL with auth headers and return raw bytes.
 
-        Used for downloading files via url_private_download.
+        Used for downloading files via url_private_download. Slack file
+        URLs commonly redirect between ``<workspace>.slack.com`` and
+        ``files.slack.com``; both accept the ``xoxc`` Bearer + ``d``
+        cookie combo, so we just need to follow the redirect chain.
+
+        The original bare ``self._client.get(url)`` call did not follow
+        redirects, surfacing a raw 302 to the caller. Fix: use a fresh
+        client with ``follow_redirects=True``.
         """
-        response = await self._client.get(url)
-        response.raise_for_status()
-        return response.content
+        async with httpx.AsyncClient(
+            headers={"Authorization": f"Bearer {self._xoxc_token}"},
+            cookies={"d": self._d_cookie},
+            timeout=30.0,
+            follow_redirects=True,
+        ) as client:
+            response = await client.get(url)
+            response.raise_for_status()
+            return response.content

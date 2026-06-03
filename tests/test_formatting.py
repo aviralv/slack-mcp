@@ -1,4 +1,4 @@
-"""Tests for message formatting helpers in slack_mcp.tools.
+"""Tests for message formatting helpers in slack_mcp.intent._helpers.
 
 These test the pure-function helpers (_format_attachments, _format_files_inline,
 _format_message, _format_messages_json, _wrap_untrusted) without needing a live
@@ -7,7 +7,7 @@ Slack API connection.
 
 import pytest
 
-from slack_mcp.tools import (
+from slack_mcp.intent._helpers import (
     _format_attachments,
     _format_files_inline,
     _format_message,

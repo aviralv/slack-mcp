@@ -1,11 +1,11 @@
-"""Tests for pre-existing utility helpers in slack_mcp.tools.
+"""Tests for pre-existing utility helpers in slack_mcp.intent._helpers.
 
 Covers _clamp, _format_ts, _format_ts_date, _format_messages — functions
 that existed before the forwarded-messages PR. Having these tests means
 future changes won't silently regress existing behavior.
 """
 
-from slack_mcp.tools import (
+from slack_mcp.intent._helpers import (
     _clamp,
     _format_message,
     _format_messages,
@@ -176,7 +176,7 @@ class TestNamedReactions:
 
 
 import pytest
-from slack_mcp.tools import _catch_up_search_date
+from slack_mcp.intent._helpers import _catch_up_search_date
 
 
 class TestCatchUpSearchDate:

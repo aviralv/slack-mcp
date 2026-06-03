@@ -1,0 +1,89 @@
+"""Dispatcher tests for slack_files."""
+
+import json
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+from slack_mcp.intent.files import _slack_files_impl
+from slack_mcp.intent.schemas import FilesDownload, FilesList
+
+
+def _parse(raw: str) -> dict:
+    return json.loads(
+        raw.split("[BEGIN UNTRUSTED CONTENT FROM Slack]\n")[1]
+        .split("\n[END UNTRUSTED CONTENT")[0]
+    )
+
+
+class TestSlackFilesImpl:
+    async def test_list_by_channel_ts_returns_files(self, mock_ctx):
+        payload = FilesList(
+            action="list", channel="C001", ts="1234567890.123",
+        )
+
+        with patch("slack_mcp.intent.files._slack_call", new_callable=AsyncMock) as mock_call:
+            mock_call.return_value = {"messages": [{
+                "files": [
+                    {"id": "F1", "name": "a.png", "filetype": "png", "size": 1024,
+                     "mimetype": "image/png"},
+                ]
+            }]}
+            result = await _slack_files_impl(mock_ctx, payload)
+
+        data = _parse(result)
+        assert data["type"] == "file_list"
+        assert len(data["files"]) == 1
+        assert data["files"][0]["id"] == "F1"
+
+    async def test_list_by_url_parses_and_calls_history(self, mock_ctx):
+        payload = FilesList(
+            action="list",
+            url="https://leanix.slack.com/archives/C0A28Q1BUR1/p1772719559214009",
+        )
+
+        with patch("slack_mcp.intent.files._slack_call", new_callable=AsyncMock) as mock_call:
+            mock_call.return_value = {"messages": [{"files": []}]}
+            result = await _slack_files_impl(mock_ctx, payload)
+
+        # The dispatcher must parse the URL into channel + ts
+        kwargs = mock_call.call_args[1]
+        assert kwargs["channel"] == "C0A28Q1BUR1"
+        assert kwargs["oldest"].startswith("1772719559.214009")
+        data = _parse(result)
+        assert data["type"] == "file_list"
+
+    async def test_list_no_files_returns_empty(self, mock_ctx):
+        payload = FilesList(
+            action="list", channel="C001", ts="1234567890.123",
+        )
+
+        with patch("slack_mcp.intent.files._slack_call", new_callable=AsyncMock) as mock_call:
+            mock_call.return_value = {"messages": [{}]}
+            result = await _slack_files_impl(mock_ctx, payload)
+
+        data = _parse(result)
+        assert data["files"] == []
+
+    async def test_download_writes_file_to_tempdir(self, mock_ctx, tmp_path):
+        payload = FilesDownload(
+            action="download", file_id="F0B705DA3LJ", save_dir=str(tmp_path),
+        )
+
+        with patch("slack_mcp.intent.files._slack_call", new_callable=AsyncMock) as mock_call, \
+             patch("slack_mcp.intent.files._slack_download", new_callable=AsyncMock) as mock_dl:
+            mock_call.return_value = {"file": {
+                "name": "report.pdf",
+                "url_private_download": "https://files.slack.com/...",
+                "mimetype": "application/pdf",
+                "title": "Report",
+                "user": "U001",
+            }}
+            mock_dl.return_value = b"%PDF-..."
+            result = await _slack_files_impl(mock_ctx, payload)
+
+        data = _parse(result)
+        assert data["type"] == "file_downloaded"
+        assert data["file_id"] == "F0B705DA3LJ"
+        assert "report.pdf" in data["path"]
+        assert (tmp_path / "report.pdf").exists()

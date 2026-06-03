@@ -1,6 +1,6 @@
 # slack-mcp
 
-Slack MCP server for Claude Code. Search messages, read channel history, send messages, and resolve Slack links — all powered by browser-extracted tokens from Firefox.
+Slack MCP server for Claude Code. 8 intent-shaped tools for searching, reading, writing, and navigating Slack — all powered by browser-extracted tokens from Firefox.
 
 ## Prerequisites
 
@@ -23,21 +23,16 @@ claude mcp add slack-mcp -- slack-mcp
 
 ## Tools
 
-| Tool | Description |
-|------|-------------|
-| `slack_search` | Search messages and files |
-| `slack_channel_history` | Read channel or DM history |
-| `slack_send_message` | Send a message to a channel or DM |
-| `slack_update_message` | Edit an existing message |
-| `slack_resolve_link` | Parse a Slack permalink into message + thread |
-| `slack_users` | Look up a user by name |
-| `slack_my_starred` | List starred channels, DMs, and groups |
-| `slack_thread` | Read thread replies |
-| `slack_saved` | List "Save for later" items |
-| `slack_batch_history` | Fetch history for multiple channels in one call |
-| `slack_message_files` | List files attached to a message |
-| `slack_download_file` | Download a file attachment to local disk |
-| `slack_catch_up` | "What did I miss since X?" — composes DMs, mentions, and channel activity into one call |
+| Tool | Purpose |
+|------|---------|
+| `slack_search` | Search messages and files by query |
+| `slack_catch_up` | "What did I miss since X?" — composes DMs, mentions, and channel activity |
+| `slack_saved` | List "Save for later" items (covers reminders via due dates) |
+| `slack_read` | Read messages — `source=channel\|channels\|thread\|link` |
+| `slack_write` | Write messages — `action=send\|update\|mark_read` |
+| `slack_react` | Add or remove a reaction — `action=add\|remove` |
+| `slack_files` | List or download files — `action=list\|download` |
+| `slack_lookup` | Resolve user or channel by name — `type=user\|users\|channel\|channels` |
 
 ## How Auth Works
 
