@@ -63,6 +63,113 @@ class TestSlackLookupUser:
         assert data["user_id"] is None
 
 
+class TestSlackLookupUserById:
+    """Issue #16: id-shaped queries route directly to users.info.
+
+    Before this fix, slack_lookup({type:'user', query:'UQ2629UVD'}) did a
+    name-substring search that had nothing to bite on, returning null —
+    even though the id was a perfectly valid user. Inline mentions in
+    slack_read bodies appear as <@UQ2629UVD>, so callers regularly arrive
+    at slack_lookup with that exact shape.
+    """
+
+    async def test_user_id_resolves_via_users_info(self, mock_ctx):
+        payload = LookupUser(type="user", query="UQ2629UVD")
+        calls = []
+
+        async def fake_call(auth, config, method, **kwargs):
+            calls.append((method, kwargs))
+            if method == "users.info":
+                assert kwargs.get("user") == "UQ2629UVD"
+                return {"user": {
+                    "id": "UQ2629UVD",
+                    "profile": {
+                        "real_name": "Cassia Test",
+                        "display_name": "cassia",
+                        "email": "cassia@example.com",
+                        "title": "Eng",
+                    },
+                }}
+            if method == "conversations.open":
+                return {"channel": {"id": "D-CASSIA"}}
+            return {}
+
+        with patch("slack_mcp.intent.reads._slack_call", new_callable=AsyncMock, side_effect=fake_call):
+            result = await _slack_lookup_impl(mock_ctx, payload)
+
+        data = _parse(result)
+        assert data["user_id"] == "UQ2629UVD"
+        assert data["dm_channel_id"] == "D-CASSIA"
+        assert data["profile"]["real_name"] == "Cassia Test"
+        # Should NOT have hit stars.list / conversations.list / users.list —
+        # the id-shaped fast path is the whole point.
+        methods = [m for m, _ in calls]
+        assert "users.info" in methods
+        assert "users.list" not in methods
+
+    async def test_mention_form_resolves(self, mock_ctx):
+        # <@U...> is what callers copy verbatim from slack_read output.
+        payload = LookupUser(type="user", query="<@UQ2629UVD>")
+
+        async def fake_call(auth, config, method, **kwargs):
+            if method == "users.info":
+                assert kwargs.get("user") == "UQ2629UVD"
+                return {"user": {
+                    "id": "UQ2629UVD",
+                    "profile": {"real_name": "Cassia Test"},
+                }}
+            if method == "conversations.open":
+                return {"channel": {"id": "D-CASSIA"}}
+            return {}
+
+        with patch("slack_mcp.intent.reads._slack_call", new_callable=AsyncMock, side_effect=fake_call):
+            result = await _slack_lookup_impl(mock_ctx, payload)
+
+        data = _parse(result)
+        assert data["user_id"] == "UQ2629UVD"
+
+    async def test_user_not_found_falls_through_to_name_search(self, mock_ctx):
+        # If users.info raises user_not_found, the query happens to look
+        # id-shaped but isn't a real id. Falling back to name-substring
+        # search is the right behaviour (a name might match).
+        from slack_mcp.slack_client import SlackAPIError
+        payload = LookupUser(type="user", query="U987654321")
+        calls = []
+
+        async def fake_call(auth, config, method, **kwargs):
+            calls.append(method)
+            if method == "users.info":
+                raise SlackAPIError("user_not_found", method)
+            if method in ("stars.list", "conversations.list", "users.list"):
+                return {"items": [], "channels": [], "members": []}
+            return {}
+
+        with patch("slack_mcp.intent.reads._slack_call", new_callable=AsyncMock, side_effect=fake_call):
+            result = await _slack_lookup_impl(mock_ctx, payload)
+
+        data = _parse(result)
+        assert data["user_id"] is None
+        # The fallback was actually exercised (not short-circuited).
+        assert "users.list" in calls or "stars.list" in calls
+
+    async def test_auth_error_propagates_does_not_fall_through(self, mock_ctx):
+        # Bare except Exception in the v1 plan would have swallowed this,
+        # silently falling back to a name search that produces a wrong-shaped
+        # null result. Auth/scope/rate-limit failures must surface.
+        from slack_mcp.slack_client import SlackAPIError
+        payload = LookupUser(type="user", query="UQ2629UVD")
+
+        async def fake_call(auth, config, method, **kwargs):
+            if method == "users.info":
+                raise SlackAPIError("not_authed", method)
+            return {}
+
+        with patch("slack_mcp.intent.reads._slack_call", new_callable=AsyncMock, side_effect=fake_call):
+            with pytest.raises(SlackAPIError) as e:
+                await _slack_lookup_impl(mock_ctx, payload)
+            assert e.value.error == "not_authed"
+
+
 class TestSlackLookupChannel:
     async def test_resolves_channel_name_to_id(self, mock_ctx):
         payload = LookupChannel(type="channel", query="engineering")

@@ -183,7 +183,7 @@ class ReadChannel(BaseModel):
     source: Literal["channel"]
     channel: Annotated[str, Field(min_length=1, description="Channel ID, DM ID, user ID, or channel name")]
     limit: Annotated[int, Field(default=20, ge=1, le=100, description="Max messages")]
-    oldest: Annotated[str | None, Field(default=None, description="Time floor (Unix ts or 5min/3h/1d/2w/1mo)")]
+    oldest: Annotated[str | None, Field(default=None, description="Time floor — Unix ts, shorthand (5min/3h/1d/2w/1mo), or ISO 8601 ('2026-06-12' or '2026-06-12T00:00:00Z'). Naive datetimes are interpreted as UTC.")]
     latest: Annotated[str | None, Field(default=None, description="Time ceiling")]
     cursor: Annotated[str | None, Field(default=None, description="Opaque continuation token from previous call")]
 
@@ -195,7 +195,7 @@ class ReadChannels(BaseModel):
 
     source: Literal["channels"]
     channels: Annotated[list[str], Field(min_length=1, description="Channel IDs")]
-    oldest: Annotated[str | None, Field(default=None)]
+    oldest: Annotated[str | None, Field(default=None, description="Time floor — Unix ts, shorthand (5min/3h/1d/2w/1mo), or ISO 8601 ('2026-06-12' or '2026-06-12T00:00:00Z'). Naive datetimes are interpreted as UTC.")]
     limit_per_channel: Annotated[int, Field(default=15, ge=1, le=100)]
     include_threads: Annotated[bool, Field(default=False, description="Inline thread replies")]
 
@@ -290,7 +290,7 @@ class SlackCatchUpPayload(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    since: Annotated[str, Field(min_length=1, description="Time floor — Unix timestamp or shorthand: 5min, 3h, 1d, 2w, 1mo")]
+    since: Annotated[str, Field(min_length=1, description="Time floor — Unix ts, shorthand (5min/3h/1d/2w/1mo), or ISO 8601 ('2026-06-12' or '2026-06-12T00:00:00Z'). Naive datetimes are interpreted as UTC.")]
     limit_per_channel: Annotated[int, Field(default=15, ge=1, le=100, description="Max messages per channel in activity section")]
     max_total: Annotated[int, Field(default=50, ge=1, le=500, description="Cap on total items returned across sections")]
     aggregate_threads: Annotated[bool, Field(default=False, description="If true, thread parents return summary instead of inline replies")]

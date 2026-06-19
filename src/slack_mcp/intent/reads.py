@@ -12,8 +12,10 @@ import json as _json
 import logging
 import re
 import time
-from typing import Annotated
+from dataclasses import dataclass
+from typing import Annotated, Literal
 
+import httpx
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 
@@ -31,6 +33,7 @@ from slack_mcp.intent._helpers import (
     _get_cb,
     _get_deps,
     _parse_time_limit,
+    _parse_retry_after,
     _resolve_user_names,
     _slack_call,
     _slack_call_with_client,
@@ -49,7 +52,30 @@ from slack_mcp.intent.schemas import (
     SlackLookupPayload,
     SlackReadPayload,
 )
-from slack_mcp.slack_client import SlackClient
+from slack_mcp.slack_client import SlackAPIError, SlackClient
+
+
+# Slack user-id shape (issue #16). Slack publishes no length contract for
+# user IDs, so the regex stays permissive on the upper bound. ``W`` prefix
+# is used in Enterprise Grid workspaces.
+_USER_ID_RE = re.compile(r"^[UW][A-Z0-9]{8,}$")
+# Mention form copied verbatim from slack_read message bodies.
+_MENTION_RE = re.compile(r"^<@([UW][A-Z0-9]{8,})>$")
+
+
+@dataclass(frozen=True)
+class _ThreadResolution:
+    """Result of one ``conversations.replies`` resolution attempt.
+
+    Used by ``slack_catch_up`` (issue #9) so the loop downstream can tell
+    "we have messages" from "we hit rate limit" from "we hit some other
+    error". A magic-string sentinel in a ``list | None`` slot was the v1
+    plan and got rejected for being hard to reason about.
+    """
+
+    status: Literal["ok", "unverified_rate_limited", "unverified_error"]
+    messages: list[dict] | None  # populated when status == "ok"
+    retry_after_s: int | None = None
 
 
 async def _slack_search_impl(
@@ -400,7 +426,56 @@ async def _slack_lookup_impl(
     ch_cache, _ = _get_caches(ctx)
 
     if isinstance(payload, LookupUser):
-        query_lower = payload.query.lower()
+        # Issue #16: callers regularly arrive here with a raw user_id (e.g.
+        # 'UQ2629UVD') copied from a slack_read message body, where mentions
+        # appear as <@UQ2629UVD>. The fuzzy name-substring search below has
+        # nothing to bite on for an id-shaped query, so it returned null
+        # for inputs that are unambiguously valid users. Route id-shaped
+        # queries (and the <@id> mention form) directly to users.info.
+        query = payload.query.strip()
+        m = _MENTION_RE.match(query)
+        if m:
+            query = m.group(1)
+
+        if _USER_ID_RE.match(query):
+            user_obj: dict | None = None
+            try:
+                info = await _slack_call(auth, config, "users.info", user=query)
+            except SlackAPIError as e:
+                if e.error != "user_not_found":
+                    # Auth, scope, rate-limit, etc. must surface — silently
+                    # falling through to a name-substring search would mask
+                    # the real failure mode.
+                    raise
+            else:
+                user_obj = info.get("user") or None
+
+            if user_obj is not None:
+                profile = user_obj.get("profile", {})
+                # conversations.open is also called below for the existing
+                # name-substring path; keep response shape identical.
+                try:
+                    dm = await _slack_call(
+                        auth, config, "conversations.open", users=query,
+                    )
+                    dm_id = dm.get("channel", {}).get("id")
+                except Exception:
+                    dm_id = None
+                return _wrap_untrusted(_json.dumps({
+                    "type": "user",
+                    "user_id": query,
+                    "dm_channel_id": dm_id,
+                    "profile": {
+                        "real_name": profile.get("real_name"),
+                        "display_name": profile.get("display_name"),
+                        "email": profile.get("email"),
+                        "title": profile.get("title"),
+                    },
+                }, indent=2))
+            # user_not_found ⇒ fall through to name-substring search.
+            # The query *happens* to look id-shaped but isn't a real id.
+
+        query_lower = query.lower()
 
         # Try stars first (fast for active contacts)
         try:
@@ -844,35 +919,90 @@ async def _slack_catch_up_impl(
         for c in deduped:
             thread_groups.setdefault((c["channel_id"], c["thread_ts"]), []).append(c)
 
-        async def _resolve_thread(ch_id: str, thread_ts: str) -> tuple[tuple[str, str], list[dict] | None]:
+        async def _resolve_thread(ch_id: str, thread_ts: str) -> tuple[tuple[str, str], _ThreadResolution]:
             async with sem:
                 try:
                     data = await _slack_call_with_client(
                         client, "conversations.replies",
                         channel=ch_id, ts=thread_ts, limit="50",
                     )
+                except httpx.HTTPStatusError as e:
+                    status_code = e.response.status_code
+                    if status_code == 429:
+                        # Issue #9: rate-limited candidates were silently
+                        # dropped from unresolved_mentions, with a raw httpx
+                        # string in summary.errors[]. Surface them as
+                        # "unverified" so the consumer knows the mention
+                        # exists but couldn't be confirmed.
+                        retry_after_s = _parse_retry_after(
+                            e.response.headers.get("Retry-After")
+                        )
+                        errors.append({
+                            "scope": "mentions",
+                            "channel_id": ch_id,
+                            "thread_ts": thread_ts,
+                            "error_code": "rate_limited",
+                            "retry_after_s": retry_after_s,
+                        })
+                        return (ch_id, thread_ts), _ThreadResolution(
+                            "unverified_rate_limited", None, retry_after_s,
+                        )
+                    errors.append({
+                        "scope": "mentions",
+                        "channel_id": ch_id,
+                        "thread_ts": thread_ts,
+                        "error_code": "http_error",
+                        "status": status_code,
+                    })
+                    return (ch_id, thread_ts), _ThreadResolution("unverified_error", None)
+                except (httpx.TimeoutException, httpx.ConnectError):
+                    errors.append({
+                        "scope": "mentions",
+                        "channel_id": ch_id,
+                        "thread_ts": thread_ts,
+                        "error_code": "transient",
+                    })
+                    return (ch_id, thread_ts), _ThreadResolution("unverified_error", None)
                 except Exception as e:
                     errors.append({
                         "scope": "mentions",
                         "channel_id": ch_id,
                         "thread_ts": thread_ts,
-                        "reason": str(e),
+                        "error_code": "exception",
+                        "reason": type(e).__name__,
                     })
-                    return (ch_id, thread_ts), None
-                return (ch_id, thread_ts), data.get("messages", [])
+                    return (ch_id, thread_ts), _ThreadResolution("unverified_error", None)
+                return (ch_id, thread_ts), _ThreadResolution("ok", data.get("messages", []))
 
         thread_resolutions = await asyncio.gather(
             *(_resolve_thread(cid, tts) for (cid, tts) in thread_groups.keys())
         )
-        thread_msgs_by_key: dict[tuple[str, str], list[dict]] = {
-            k: v for k, v in thread_resolutions if v is not None
-        }
+        thread_results_by_key: dict[tuple[str, str], _ThreadResolution] = dict(thread_resolutions)
 
         unresolved_mentions = []
         for (ch_id, thread_ts), group in thread_groups.items():
-            thread_msgs = thread_msgs_by_key.get((ch_id, thread_ts))
-            if thread_msgs is None:
+            res = thread_results_by_key.get((ch_id, thread_ts))
+            if res is None or res.status == "unverified_error":
+                # Genuinely lost — keep current "drop" behaviour for non-
+                # rate-limit errors. Rate-limited has its own branch below
+                # so the consumer learns about the candidate.
                 continue
+            if res.status == "unverified_rate_limited":
+                for c in group:
+                    unresolved_mentions.append({
+                        "channel_id": c["channel_id"],
+                        "channel_name": c["channel_name"],
+                        "_author_id": c["author_id"],
+                        "author": c["author_username"] or c["author_id"],
+                        "text": c["text"],
+                        "ts": c["ts"],
+                        "thread_ts": c["thread_ts"],
+                        "trigger": c["trigger"],
+                        "resolution_status": "unverified_rate_limited",
+                        "retry_after_s": res.retry_after_s,
+                    })
+                continue
+            thread_msgs = res.messages or []
 
             engaged = False
             for tm in thread_msgs:
@@ -922,6 +1052,7 @@ async def _slack_catch_up_impl(
                     "ts": c["ts"],
                     "thread_ts": c["thread_ts"],
                     "trigger": trigger,
+                    "resolution_status": "unresolved",
                 })
 
         # Phase 3c: budget check — DMs always go in, then mentions, then channels
@@ -1128,8 +1259,16 @@ def _format_catch_up_markdown(payload: dict, since_unix: float) -> str:
         for m in ms:
             trigger = m.get("trigger", "direct")
             tag = "@channel" if trigger == "channel" else ("@here" if trigger == "here" else "direct")
+            # Issue #9: rate-limited candidates appear in this list with
+            # resolution_status='unverified_rate_limited'. Mark them so
+            # human readers know the mention exists but couldn't be
+            # confirmed as still unresolved.
+            extra = ""
+            if m.get("resolution_status") == "unverified_rate_limited":
+                ra = m.get("retry_after_s")
+                extra = f" [rate-limited, retry after {ra}s]" if ra else " [rate-limited]"
             parts.append(
-                f"- **{m['author']}** in **{m.get('channel_name','')}** [{tag}]: "
+                f"- **{m['author']}** in **{m.get('channel_name','')}** [{tag}]{extra}: "
                 f"{m.get('text','')[:300]} `(channel: {m['channel_id']} | ts: {m['ts']})`"
             )
     else:

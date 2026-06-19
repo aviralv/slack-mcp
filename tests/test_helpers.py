@@ -269,3 +269,89 @@ class TestParseTimeLimit:
         # Other strings (not matching the regex) pass through unchanged —
         # this is how Unix timestamps survive
         assert _parse_time_limit("abc") == "abc"
+
+
+class TestParseTimeLimitISO8601:
+    """Issue #15: ISO 8601 was silently passed to Slack's API, which
+    doesn't recognise the shape, so calls returned 0 messages with no
+    error signal. Now we parse to Unix seconds with explicit UTC for
+    naive datetimes (host-local would drift across deploy environments).
+    """
+
+    def test_iso_with_z_utc(self):
+        # 2026-06-12T00:00:00Z = 1781222400
+        assert _parse_time_limit("2026-06-12T00:00:00Z") == str(1781222400.0)
+
+    def test_iso_with_lowercase_z(self):
+        # Slack's own UI sometimes copies lowercase 'z'. Treat the same.
+        assert _parse_time_limit("2026-06-12T00:00:00z") == str(1781222400.0)
+
+    def test_iso_with_offset(self):
+        # 2026-06-12T02:00:00+02:00 = same instant as 00:00:00Z
+        assert _parse_time_limit("2026-06-12T02:00:00+02:00") == str(1781222400.0)
+
+    def test_iso_naive_treated_as_utc(self, monkeypatch):
+        """Naive datetime ⇒ UTC, never host-local TZ.
+
+        This test deliberately monkeypatches TZ to a non-UTC zone so a
+        regression to ``.timestamp()`` on naive (which uses local TZ)
+        would produce a wrong epoch and fail.
+        """
+        import time as _t
+        monkeypatch.setenv("TZ", "America/Los_Angeles")
+        if hasattr(_t, "tzset"):
+            _t.tzset()
+        try:
+            assert _parse_time_limit("2026-06-12T00:00:00") == str(1781222400.0)
+        finally:
+            monkeypatch.delenv("TZ", raising=False)
+            if hasattr(_t, "tzset"):
+                _t.tzset()
+
+    def test_date_only_treated_as_utc_midnight(self, monkeypatch):
+        import time as _t
+        monkeypatch.setenv("TZ", "America/Los_Angeles")
+        if hasattr(_t, "tzset"):
+            _t.tzset()
+        try:
+            assert _parse_time_limit("2026-06-12") == str(1781222400.0)
+        finally:
+            monkeypatch.delenv("TZ", raising=False)
+            if hasattr(_t, "tzset"):
+                _t.tzset()
+
+    def test_malformed_iso_raises(self):
+        # Silent pass-through is exactly the bug #15 was filed for.
+        with pytest.raises(ValueError) as e:
+            _parse_time_limit("2026-13-99T00:00:00Z")
+        assert "ISO 8601" in str(e.value)
+
+    def test_unix_timestamp_still_passes_through(self):
+        # The ISO branch is anchored on YYYY-MM-DD, so existing Unix-ts
+        # behaviour is unchanged.
+        assert _parse_time_limit("1700000000") == "1700000000"
+        assert _parse_time_limit("1700000000.123456") == "1700000000.123456"
+
+
+class TestParseRetryAfter:
+    """Issue #9: Retry-After can be either integer-seconds or HTTP-date."""
+
+    def test_none_returns_none(self):
+        from slack_mcp.intent._helpers import _parse_retry_after
+        assert _parse_retry_after(None) is None
+        assert _parse_retry_after("") is None
+
+    def test_integer_seconds(self):
+        from slack_mcp.intent._helpers import _parse_retry_after
+        assert _parse_retry_after("30") == 30
+        assert _parse_retry_after("  30  ") == 30
+
+    def test_http_date(self):
+        # Pick a date well in the future so the result is positive
+        from slack_mcp.intent._helpers import _parse_retry_after
+        result = _parse_retry_after("Wed, 21 Oct 2099 07:28:00 GMT")
+        assert result is not None and result > 0
+
+    def test_garbage_returns_none(self):
+        from slack_mcp.intent._helpers import _parse_retry_after
+        assert _parse_retry_after("not-a-date") is None

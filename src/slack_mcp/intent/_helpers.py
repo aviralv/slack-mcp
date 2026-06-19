@@ -8,7 +8,7 @@ import logging
 import re
 import tempfile
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated
 
@@ -101,18 +101,35 @@ _TIME_MULTIPLIERS = {
     "mo": 30 * 86400,  # 30 days per month — same convention as the legacy 'm' meant
 }
 
+# ISO 8601 hint — anchors on YYYY-MM-DD so existing Unix timestamps (which
+# fromisoformat will happily accept in some forms) keep their pass-through
+# behaviour. We only divert to the ISO branch when the value clearly looks
+# like a date or datetime.
+_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_ISO_HINT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}([T ]|$)")
+
 
 def _parse_time_limit(value: str | None) -> str | None:
     """Convert human-readable durations to Unix timestamps.
 
     Accepted units: ``min`` (minutes), ``h`` (hours), ``d`` (days), ``w``
-    (weeks), ``mo`` (months, 30 days). Raw Unix timestamps and ``None``
-    pass through unchanged.
+    (weeks), ``mo`` (months, 30 days). ISO 8601 timestamps and date-only
+    forms (``2026-06-12``, ``2026-06-12T00:00:00Z``, ``...+02:00``) are
+    parsed to Unix seconds. Raw Unix timestamps and ``None`` pass through
+    unchanged.
+
+    Naive datetimes (no offset) are interpreted as **UTC**, not host-local.
+    Picking host-local would make output drift across deploy environments,
+    which is exactly the silent-empty class of bug issue #15 was filed for.
 
     The bare suffix ``m`` is rejected with a clear error — it's a
     documented footgun (issue #8). Users and LLMs read ``1m`` as
     minutes; the original implementation read it as 1 month, leading
     to vastly larger windows than intended. Use ``1min`` or ``1mo``.
+
+    A malformed ISO-shaped value raises ``ValueError`` with the accepted
+    forms listed (issue #15) — silent pass-through to Slack's API
+    produces 0-message responses with no error signal.
     """
     if not value:
         return value
@@ -130,7 +147,52 @@ def _parse_time_limit(value: str | None) -> str | None:
             "or months. Use 'min' for minutes (e.g. '5min') or 'mo' for "
             "months (e.g. '2mo')."
         )
+    # ISO 8601 — date-only or datetime. Anchored regex so we don't intercept
+    # Unix timestamps that happen to parse via fromisoformat.
+    if _ISO_HINT_RE.match(stripped):
+        candidate = stripped
+        if _DATE_ONLY_RE.match(candidate):
+            # Treat date-only as midnight UTC, not host-local midnight.
+            candidate = candidate + "T00:00:00+00:00"
+        # Python 3.10's fromisoformat does not accept 'Z' or 'z'; 3.11+
+        # does. Normalise both forms so we behave the same on either.
+        if candidate.endswith(("Z", "z")):
+            candidate = candidate[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(candidate)
+        except ValueError as e:
+            raise ValueError(
+                f"oldest/since {value!r} looks like an ISO 8601 timestamp "
+                "but did not parse. Accepted: '2026-06-12', "
+                "'2026-06-12T00:00:00Z', '2026-06-12T00:00:00+02:00', or "
+                "shorthand '5min'/'3h'/'1d'/'2w'/'1mo'."
+            ) from e
+        if dt.tzinfo is None:
+            # Naive datetime ⇒ UTC. Never host-local.
+            dt = dt.replace(tzinfo=timezone.utc)
+        return str(dt.timestamp())
     return value
+
+
+def _parse_retry_after(value: str | None) -> int | None:
+    """Parse an HTTP ``Retry-After`` header to integer seconds.
+
+    Per RFC 7231 §7.1.3 the value is either a non-negative integer (seconds)
+    or an HTTP-date. Unparseable values return ``None``. Used by
+    ``slack_catch_up`` to surface ``retry_after_s`` on rate-limited
+    candidates (issue #9).
+    """
+    if not value:
+        return None
+    s = value.strip()
+    if s.isdigit():
+        return int(s)
+    try:
+        from email.utils import parsedate_to_datetime
+        dt = parsedate_to_datetime(s)
+        return max(0, int(dt.timestamp() - time.time()))
+    except Exception:
+        return None
 
 
 def _catch_up_search_date(since_unix_ts: str) -> str:
