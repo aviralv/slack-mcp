@@ -87,6 +87,7 @@ async def _slack_search_impl(
 ) -> str:
     """Search Slack messages and files (FastMCP-independent body)."""
     auth, config = _get_deps(ctx)
+    _, usr_cache = _get_caches(ctx)
     msgs: list[dict] = []
     files: list[dict] = []
 
@@ -95,9 +96,46 @@ async def _slack_search_impl(
             auth, config, "search.messages",
             query=query, count=str(_clamp(count)), sort=sort,
         )
-        for m in data.get("messages", {}).get("matches", []):
+        raw_matches = data.get("messages", {}).get("matches", [])
+
+        # Issue #20: search.messages returns `channel.name = <other-user-id>`
+        # for 1:1 DMs (is_im). Resolve those user_ids to display names so
+        # callers don't have to follow up with slack_lookup / slack_read.
+        # Group DMs (is_mpim) already return a synthesized `mpdm-...` name.
+        dm_user_ids: set[str] = set()
+        for m in raw_matches:
+            ch = m.get("channel", {}) or {}
+            if ch.get("is_im"):
+                # For IMs the `name` field carries the other user's user_id.
+                # `channel.user` is not consistently present on search hits.
+                uid = ch.get("user") or ch.get("name") or ""
+                if uid:
+                    dm_user_ids.add(uid)
+        dm_names = await _resolve_user_names(
+            auth, config, dm_user_ids, cache=usr_cache,
+        )
+
+        for m in raw_matches:
+            ch = m.get("channel", {}) or {}
+            ch_id = ch.get("id", "")
+            raw_name = ch.get("name", "")
+            # Issue #21: explicit channel_type so callers don't have to
+            # parse prefixes (`mpdm-`, `DM with `) to dispatch on shape.
+            if ch.get("is_im"):
+                channel_type = "im"
+                uid = ch.get("user") or raw_name
+                display = dm_names.get(uid, uid)
+                channel_name = f"DM with {display}"
+            elif ch.get("is_mpim"):
+                channel_type = "mpim"
+                channel_name = raw_name or ch_id or "unknown"
+            else:
+                channel_type = "channel"
+                channel_name = raw_name or "unknown"
             msgs.append({
-                "channel_name": m.get("channel", {}).get("name", "unknown"),
+                "channel_id": ch_id,
+                "channel_name": channel_name,
+                "channel_type": channel_type,
                 "user": m.get("username", m.get("user", "unknown")),
                 "text": m.get("text", ""),
                 "ts": m.get("ts", ""),
