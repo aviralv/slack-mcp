@@ -188,6 +188,9 @@ class TestSlackLookupChannel:
         assert data["type"] == "channel"
         assert data["channel_id"] == "C001"
         assert data["name"] == "engineering"
+        # LookupChannel always resolves to a regular channel; types filter
+        # excludes IMs and MPDMs.
+        assert data["channel_type"] == "channel"
 
 
 class TestSlackLookupUsers:
@@ -236,3 +239,6 @@ class TestSlackLookupChannels:
         assert len(data["matches"]) == 2
         names = [m["name"] for m in data["matches"]]
         assert "team-alpha" in names
+        # Each match carries channel_type='channel' — the conversations.list
+        # call filters to public_channel,private_channel.
+        assert all(m["channel_type"] == "channel" for m in data["matches"])

@@ -119,6 +119,47 @@ class TestSlackReadChannels:
         assert data["type"] == "messages_by_channel"
         assert set(data["channels"].keys()) == {"C001", "C002", "C003"}
         assert sorted(history_calls) == ["C001", "C002", "C003"]
+        # Every entry carries an explicit channel_type — these are regular
+        # channels (no is_im / is_mpim flags in the mocked conversations.info).
+        for entry in data["channels"].values():
+            assert entry["channel_type"] == "channel"
+
+    async def test_channel_type_im_and_mpim(self, mock_ctx):
+        """messages_by_channel entries carry the right channel_type for
+        DMs (is_im) and group DMs (is_mpim), not just regular channels.
+        """
+        payload = ReadChannels(
+            source="channels", channels=["D001", "G001", "C001"],
+            limit_per_channel=5,
+        )
+
+        auth = mock_ctx.request_context.lifespan_context["auth"]
+        auth.get_credentials.return_value = ("xoxc", "d")
+
+        async def fake_api(method, **kwargs):
+            if method == "conversations.history":
+                return {"messages": []}
+            if method == "conversations.info":
+                cid = kwargs.get("channel", "")
+                if cid == "D001":
+                    return {"channel": {"is_im": True, "user": "U999"}}
+                if cid == "G001":
+                    return {"channel": {"is_mpim": True, "name": "mpdm-a--b--c-1"}}
+                return {"channel": {"name": "general"}}
+            return {}
+
+        with patch("slack_mcp.intent.reads.SlackClient") as MockClient:
+            client_instance = AsyncMock()
+            client_instance.api_call = AsyncMock(side_effect=fake_api)
+            MockClient.return_value.__aenter__ = AsyncMock(return_value=client_instance)
+            MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
+
+            result = await _slack_read_impl(mock_ctx, payload)
+
+        data = _parse(result)
+        assert data["channels"]["D001"]["channel_type"] == "im"
+        assert data["channels"]["G001"]["channel_type"] == "mpim"
+        assert data["channels"]["C001"]["channel_type"] == "channel"
 
     async def test_chunks_above_ten_channels(self, mock_ctx):
         channels = [f"C{i:03d}" for i in range(15)]

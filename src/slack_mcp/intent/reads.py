@@ -288,7 +288,7 @@ async def _slack_read_impl(
                     except Exception:
                         return ch_id, [], None
 
-            async def fetch_name(ch_id: str) -> tuple[str, str]:
+            async def fetch_name(ch_id: str) -> tuple[str, str, str]:
                 async with sem:
                     try:
                         data = await _slack_call_with_client(client, "conversations.info", channel=ch_id)
@@ -296,14 +296,17 @@ async def _slack_read_impl(
                         name = ch_info.get("name") or ch_id
                         prefix = "" if ch_info.get("is_mpim") else "#"
                         if ch_info.get("is_im"):
-                            return ch_id, f"DM ({ch_id})"
-                        return ch_id, f"{prefix}{name}"
+                            return ch_id, f"DM ({ch_id})", "im"
+                        if ch_info.get("is_mpim"):
+                            return ch_id, f"{prefix}{name}", "mpim"
+                        return ch_id, f"{prefix}{name}", "channel"
                     except Exception:
-                        return ch_id, ch_id
+                        return ch_id, ch_id, "channel"
 
             results = await asyncio.gather(*(fetch_one(cid) for cid in payload.channels))
             names = await asyncio.gather(*(fetch_name(cid) for cid in payload.channels))
-            name_map = dict(names)
+            name_map = {ch_id: name for ch_id, name, _ in names}
+            type_map = {ch_id: ch_type for ch_id, _, ch_type in names}
 
             all_user_ids: set[str] = set()
             for _, msgs, _ in results:
@@ -319,6 +322,7 @@ async def _slack_read_impl(
         for ch_id, msgs, next_cursor in results:
             channels_out[ch_id] = {
                 "name": name_map.get(ch_id, ch_id),
+                "channel_type": type_map.get(ch_id, "channel"),
                 "messages": [
                     {
                         "ts": m.get("ts", ""),
@@ -632,6 +636,10 @@ async def _slack_lookup_impl(
                         "type": "channel",
                         "channel_id": ch_id,
                         "name": ch_name,
+                        # LookupChannel filters to public_channel,private_channel
+                        # via search and conversations.list, so the type is
+                        # always "channel". DMs/MPDMs are not lookup targets.
+                        "channel_type": "channel",
                     }, indent=2))
 
             # Fallback: conversations.list
@@ -648,6 +656,7 @@ async def _slack_lookup_impl(
                         "type": "channel",
                         "channel_id": ch_id,
                         "name": ch.get("name", name_clean),
+                        "channel_type": "channel",
                     }, indent=2))
         except Exception:
             pass
@@ -656,6 +665,7 @@ async def _slack_lookup_impl(
             "type": "channel",
             "channel_id": None,
             "name": None,
+            "channel_type": None,
         }, indent=2))
 
     if isinstance(payload, LookupUsers):
@@ -713,6 +723,9 @@ async def _slack_lookup_impl(
                     ch_matches.append({
                         "channel_id": ch.get("id"),
                         "name": name,
+                        # types=public_channel,private_channel above means
+                        # every match is a regular channel.
+                        "channel_type": "channel",
                         "is_member": ch.get("is_member", False),
                         "is_private": ch.get("is_private", False),
                     })
@@ -1192,7 +1205,7 @@ async def _slack_catch_up_impl(
                 truncated = bool(data.get("has_more"))
                 return ch_id, {"messages": msgs, "truncated": truncated}
 
-        async def _channel_name(ch_id: str) -> tuple[str, str]:
+        async def _channel_name(ch_id: str) -> tuple[str, str, str]:
             async with sem:
                 try:
                     info = await _slack_call_with_client(client, "conversations.info", channel=ch_id)
@@ -1200,13 +1213,14 @@ async def _slack_catch_up_impl(
                     if ch_info.get("is_im"):
                         other = ch_info.get("user", "")
                         if other and other in users:
-                            return ch_id, f"DM with {users[other]}"
-                        return ch_id, f"DM ({ch_id})"
+                            return ch_id, f"DM with {users[other]}", "im"
+                        return ch_id, f"DM ({ch_id})", "im"
                     name = ch_info.get("name") or ch_id
-                    prefix = "" if ch_info.get("is_mpim") else "#"
-                    return ch_id, f"{prefix}{name}"
+                    if ch_info.get("is_mpim"):
+                        return ch_id, name, "mpim"
+                    return ch_id, f"#{name}", "channel"
                 except Exception:
-                    return ch_id, ch_id
+                    return ch_id, ch_id, "channel"
 
         ch_results = await asyncio.gather(*(_fetch_channel(cid) for cid in scan_channels))
         channel_activity = {}
@@ -1243,7 +1257,8 @@ async def _slack_catch_up_impl(
 
         # Resolve channel display names (depends on `users` for DM display)
         name_results = await asyncio.gather(*(_channel_name(cid) for cid in channel_activity.keys()))
-        ch_names = dict(name_results)
+        ch_names = {ch_id: name for ch_id, name, _ in name_results}
+        ch_types = {ch_id: ch_type for ch_id, _, ch_type in name_results}
 
         # Format messages for output
         formatted_activity: dict[str, dict] = {}
@@ -1270,6 +1285,7 @@ async def _slack_catch_up_impl(
                 rendered = _format_messages_json(msgs, users)
             formatted_activity[ch_id] = {
                 "name": ch_names.get(ch_id, ch_id),
+                "channel_type": ch_types.get(ch_id, "channel"),
                 "messages": rendered,
                 "truncated": info["truncated"],
             }
