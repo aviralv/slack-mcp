@@ -291,6 +291,7 @@ class SlackCatchUpPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     since: Annotated[str, Field(min_length=1, description="Time floor — Unix ts, shorthand (5min/3h/1d/2w/1mo), or ISO 8601 ('2026-06-12' or '2026-06-12T00:00:00Z'). Naive datetimes are interpreted as UTC.")]
+    until: Annotated[str | None, Field(default=None, min_length=1, description="Time ceiling (optional, exclusive) on matched message timestamps. Same accepted formats as `since`. Omit for through-now (default). Bounds the matched messages only — engagement/resolution checks (DM last-sender, thread replies) always use current state, so results are monotone in the window (wider `until` ⊇ narrower `until`). Required for deterministic replay of historical fixtures (issue #18).")]
     limit_per_channel: Annotated[int, Field(default=15, ge=1, le=100, description="Max messages per channel in activity section")]
     max_total: Annotated[int, Field(default=50, ge=1, le=500, description="Cap on total items returned across sections")]
     aggregate_threads: Annotated[bool, Field(default=False, description="If true, thread parents return summary instead of inline replies")]

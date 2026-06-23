@@ -17,6 +17,8 @@ If a real gap surfaces during distribution, file as a separate issue.
 
 from slack_mcp.intent.reads import _ThreadResolution
 
+import pytest
+
 
 class TestThreadResolution:
     """Issue #9: 429 candidates were silently dropped from
@@ -45,4 +47,47 @@ class TestThreadResolution:
         assert res.status == "unverified_error"
         assert res.messages is None
         assert res.retry_after_s is None
+
+
+class TestUntilUpperBound:
+    """Issue #18: `until` adds an exclusive upper bound so historical
+    fixtures don't bleed in messages from after the recording cutoff.
+    """
+
+    async def test_since_after_until_raises(self, mock_ctx):
+        from fastmcp.exceptions import ToolError
+
+        from slack_mcp.intent.reads import _slack_catch_up_impl
+
+        with pytest.raises(ToolError, match="must be earlier than"):
+            await _slack_catch_up_impl(
+                mock_ctx,
+                since="2026-06-13T00:00:00Z",
+                until="2026-06-12T00:00:00Z",
+            )
+
+    async def test_until_equal_to_since_raises(self, mock_ctx):
+        # Same instant on both bounds → empty window. Reject loudly.
+        from fastmcp.exceptions import ToolError
+
+        from slack_mcp.intent.reads import _slack_catch_up_impl
+
+        with pytest.raises(ToolError, match="must be earlier than"):
+            await _slack_catch_up_impl(
+                mock_ctx,
+                since="2026-06-12T00:00:00Z",
+                until="2026-06-12T00:00:00Z",
+            )
+
+    async def test_unparseable_until_raises(self, mock_ctx):
+        from fastmcp.exceptions import ToolError
+
+        from slack_mcp.intent.reads import _slack_catch_up_impl
+
+        with pytest.raises(ToolError, match="`until` did not resolve to a numeric timestamp"):
+            await _slack_catch_up_impl(
+                mock_ctx,
+                since="2026-06-12T00:00:00Z",
+                until="not-a-time",
+            )
 

@@ -700,8 +700,18 @@ async def _slack_catch_up_impl(
     max_total: int = 50,
     aggregate_threads: bool = False,
     format: str = "markdown",
+    until: str | None = None,
 ) -> str:
-    """Catch up on Slack since a given time (FastMCP-independent body)."""
+    """Catch up on Slack since a given time (FastMCP-independent body).
+
+    ``until`` is an optional exclusive upper bound (issue #18) with the same
+    accepted formats as ``since``. It bounds **matched message timestamps
+    only** — the channel-activity fetch and the mention-candidate filter.
+    Engagement/resolution checks (DM last-sender, thread replies) always
+    use current state. This keeps results monotone in the window: a wider
+    ``until`` always returns a superset of a narrower ``until``. Callers
+    that need "as of T" state semantics filter further themselves.
+    """
     if not since:
         raise ToolError("`since` is required (e.g., '1d', '2w', or a Unix timestamp).")
 
@@ -716,6 +726,23 @@ async def _slack_catch_up_impl(
         since_unix = float(parsed_since)
     except ValueError:
         raise ToolError(f"`since` did not resolve to a numeric timestamp: {parsed_since!r}")
+
+    # `until` is optional. When provided, it acts as an exclusive upper
+    # bound (mirrors slack_read's `latest`). When None, downstream code
+    # treats it as "no ceiling" by omitting the parameter from Slack calls.
+    until_unix: float | None = None
+    if until is not None:
+        parsed_until = _parse_time_limit(until)
+        if not parsed_until:
+            raise ToolError(f"Could not parse `until`: {until!r}")
+        try:
+            until_unix = float(parsed_until)
+        except ValueError:
+            raise ToolError(f"`until` did not resolve to a numeric timestamp: {parsed_until!r}")
+        if since_unix >= until_unix:
+            raise ToolError(
+                f"`since` ({since_unix}) must be earlier than `until` ({until_unix})."
+            )
 
     search_date = _catch_up_search_date(parsed_since)
     limit_per_channel_clamped = _clamp(limit_per_channel, 1, 100)
@@ -880,6 +907,11 @@ async def _slack_catch_up_impl(
                     continue
                 try:
                     if float(ts) < since_unix:
+                        continue
+                    # Issue #18: drop candidates past the upper bound so
+                    # historical replays don't bleed in messages from the
+                    # future-from-the-fixture's-perspective.
+                    if until_unix is not None and float(ts) >= until_unix:
                         continue
                 except ValueError:
                     continue
@@ -1105,11 +1137,15 @@ async def _slack_catch_up_impl(
         async def _fetch_channel(ch_id: str) -> tuple[str, dict | None]:
             async with sem:
                 try:
+                    params: dict = {
+                        "channel": ch_id,
+                        "oldest": str(since_unix),
+                        "limit": str(limit_per_channel_clamped),
+                    }
+                    if until_unix is not None:
+                        params["latest"] = str(until_unix)
                     data = await _slack_call_with_client(
-                        client, "conversations.history",
-                        channel=ch_id,
-                        oldest=str(since_unix),
-                        limit=str(limit_per_channel_clamped),
+                        client, "conversations.history", **params,
                     )
                 except Exception as e:
                     errors.append({"scope": "channel", "channel_id": ch_id, "reason": str(e)})
@@ -1352,8 +1388,9 @@ def register_reads(mcp: FastMCP) -> None:
             SlackCatchUpPayload,
             "What did I miss since X? Composes DMs, @-mentions (incl. @channel/@here), "
             "and channel activity. Required: since (1d, 2w, 3h, 1mo, or Unix ts). "
-            "Optional: limit_per_channel (1-100), max_total (1-500), aggregate_threads, "
-            "format ('markdown' | 'json').",
+            "Optional: until (exclusive upper bound, same formats as since — omit for "
+            "through-now), limit_per_channel (1-100), max_total (1-500), "
+            "aggregate_threads, format ('markdown' | 'json').",
         ],
     ) -> str:
         """Catch up on Slack since a given time.
@@ -1369,6 +1406,7 @@ def register_reads(mcp: FastMCP) -> None:
             payload.max_total,
             payload.aggregate_threads,
             payload.format,
+            payload.until,
         )
 
     @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})

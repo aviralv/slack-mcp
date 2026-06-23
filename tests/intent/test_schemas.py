@@ -287,3 +287,20 @@ class TestSlackCatchUpPayload:
             self.ta.validate_python({"since": "1d", "limit_per_channel": 200})
         with pytest.raises(ValidationError):
             self.ta.validate_python({"since": "1d", "max_total": 1000})
+
+    def test_until_optional_default_none(self):
+        # Issue #18: `until` is optional. Omitting it = "through now".
+        result = self.ta.validate_python({"since": "1d"})
+        assert result.until is None
+
+    def test_until_accepts_iso(self):
+        result = self.ta.validate_python({
+            "since": "2026-06-12T00:00:00Z",
+            "until": "2026-06-13T00:00:00Z",
+        })
+        assert result.until == "2026-06-13T00:00:00Z"
+
+    def test_empty_until_rejected(self):
+        # Same min_length=1 rule as `since`.
+        with pytest.raises(ValidationError):
+            self.ta.validate_python({"since": "1d", "until": ""})
