@@ -762,6 +762,16 @@ async def _slack_catch_up_impl(
     use current state. This keeps results monotone in the window: a wider
     ``until`` always returns a superset of a narrower ``until``. Callers
     that need "as of T" state semantics filter further themselves.
+
+    Issue #23: when ``until`` is set, the channel-activity surface
+    broadens to **every member channel** instead of only starred+unread.
+    The default pool collapses to current-unread in practice (since
+    ``stars.list`` is effectively dead post-2024), so a channel active
+    in ``[since, until]`` silently disappears from a ``until=D+1`` replay
+    once its messages get read. Live morning case (``until=None``) is
+    unchanged — starred + unread is the correct briefing filter when no
+    upper bound is given. MAX_CHANNELS_TO_SCAN caps the historical scan
+    at 50; mention-channels still rank first within the cap.
     """
     if not since:
         raise ToolError("`since` is required (e.g., '1d', '2w', or a Unix timestamp).")
@@ -909,7 +919,29 @@ async def _slack_catch_up_impl(
         starred_ch_ids = {cid for cid in starred_ch_ids if cid in member_channel_ids}
 
         dm_ids: list[str] = sorted(starred_dm_ids | unread_dm_ids)
-        non_dm_ids: list[str] = sorted(starred_ch_ids | unread_ch_ids)
+        # Issue #23: when `until` is set, the caller is asking about a
+        # bounded historical window, not "what's unread right now." The
+        # default pool (starred ∪ unread) silently drops a channel that
+        # was active during [since, until] but is now read — because
+        # `stars.list` is effectively dead for many users post-2024,
+        # `starred_ch_ids` is usually empty in practice, so the pool
+        # collapses to current-unread-only. That breaks the determinism
+        # `until` exists to provide.
+        #
+        # When `until` is set, broaden to **every member channel**.
+        # MAX_CHANNELS_TO_SCAN (50, capped downstream) keeps the scan
+        # bounded; mention-channels remain priority-ranked first. Without
+        # `until` the default pool stays — live morning briefings still
+        # surface starred + unread only, which is the correct filter
+        # there (no one wants already-handled channels in a briefing).
+        if until_unix is not None:
+            non_dm_pool: set[str] = {
+                cid for cid in member_channel_ids
+                if not cid.startswith("D")  # exclude IMs; DMs handled separately
+            }
+        else:
+            non_dm_pool = starred_ch_ids | unread_ch_ids
+        non_dm_ids: list[str] = sorted(non_dm_pool)
 
         # Phase 3a: check DMs for last-sender — surface unanswered ones.
         async def _check_dm(ch_id: str) -> dict | None:

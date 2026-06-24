@@ -91,3 +91,115 @@ class TestUntilUpperBound:
                 until="not-a-time",
             )
 
+
+class TestChannelActivityReadStateFilter:
+    """Issue #23: when ``until`` is set, the channel-activity surface must
+    broaden to every member channel so historical replays are deterministic.
+
+    The actual failure mode is subtle: `stars.list` is effectively dead
+    for many users post-2024, so `starred_ch_ids` is usually empty. That
+    means the default pool collapses to current-unread-only — and a
+    channel that was active on day D but has since been read silently
+    disappears from a `until=D+1` replay.
+
+    Without ``until`` (the live morning case), the read-state filter
+    stays — already-handled channels do not belong in a briefing.
+    """
+
+    @staticmethod
+    def _make_fake_api(history_calls):
+        """Stub Slack API. Two member channels:
+          - C-MEMBER-READ: member, unread_count=0 (read, no mentions)
+          - C-MEMBER-UNREAD: member, unread_count=5 (unread)
+        Empty stars (the realistic post-2024 case). The failure mode is
+        whether C-MEMBER-READ surfaces despite being read.
+        """
+        async def fake_api(method, **kwargs):
+            if method == "auth.test":
+                return {"user_id": "UME"}
+            if method == "stars.list":
+                return {"items": []}  # stars.list dead in practice
+            if method == "users.conversations":
+                return {"channels": [
+                    {"id": "C-MEMBER-READ", "unread_count": 0},
+                    {"id": "C-MEMBER-UNREAD", "unread_count": 5, "is_im": False},
+                ]}
+            if method == "search.messages":
+                return {"messages": {"matches": []}}
+            if method == "conversations.history":
+                ch = kwargs.get("channel", "")
+                history_calls.append(ch)
+                return {"messages": [
+                    {"user": "UME", "text": f"in {ch}", "ts": "1782200000.000"},
+                ]}
+            if method == "conversations.info":
+                cid = kwargs.get("channel", "")
+                return {"channel": {"id": cid, "name": cid.lower()}}
+            if method == "users.info":
+                return {"user": {"profile": {"real_name": "Test User"}}}
+            return {}
+        return fake_api
+
+    async def test_until_set_includes_read_member_channels(self, mock_ctx):
+        """With ``until`` set, every member channel is in the pool — even
+        the read one with no mentions, no stars, and zero unread count.
+        This is the deterministic-replay path: don't drop channels that
+        were active in the window just because they're read now.
+        """
+        from unittest.mock import AsyncMock, patch
+
+        from slack_mcp.intent.reads import _slack_catch_up_impl
+
+        auth = mock_ctx.request_context.lifespan_context["auth"]
+        auth.get_credentials.return_value = ("xoxc", "d")
+
+        history_calls: list[str] = []
+        fake_api = self._make_fake_api(history_calls)
+
+        with patch("slack_mcp.intent.reads.SlackClient") as MockClient:
+            client_instance = AsyncMock()
+            client_instance.api_call = AsyncMock(side_effect=fake_api)
+            MockClient.return_value.__aenter__ = AsyncMock(return_value=client_instance)
+            MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
+
+            await _slack_catch_up_impl(
+                mock_ctx,
+                since="2026-06-12T00:00:00Z",
+                until="2026-06-13T00:00:00Z",
+                format="json",
+            )
+
+        assert "C-MEMBER-READ" in history_calls
+        assert "C-MEMBER-UNREAD" in history_calls
+
+    async def test_until_none_excludes_read_member_channels(self, mock_ctx):
+        """Without ``until``, the live-morning read-state filter applies —
+        the read channel is excluded; only the unread one surfaces. This
+        is the correct briefing filter (no one wants already-handled
+        channels in their morning briefing).
+        """
+        from unittest.mock import AsyncMock, patch
+
+        from slack_mcp.intent.reads import _slack_catch_up_impl
+
+        auth = mock_ctx.request_context.lifespan_context["auth"]
+        auth.get_credentials.return_value = ("xoxc", "d")
+
+        history_calls: list[str] = []
+        fake_api = self._make_fake_api(history_calls)
+
+        with patch("slack_mcp.intent.reads.SlackClient") as MockClient:
+            client_instance = AsyncMock()
+            client_instance.api_call = AsyncMock(side_effect=fake_api)
+            MockClient.return_value.__aenter__ = AsyncMock(return_value=client_instance)
+            MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
+
+            await _slack_catch_up_impl(
+                mock_ctx,
+                since="2026-06-12T00:00:00Z",
+                format="json",
+            )
+
+        assert "C-MEMBER-READ" not in history_calls
+        assert "C-MEMBER-UNREAD" in history_calls
+
