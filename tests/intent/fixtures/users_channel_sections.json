@@ -1,0 +1,87 @@
+{
+  "ok": true,
+  "channel_sections": [
+    {
+      "channel_section_id": "L000000001",
+      "name": "Salesforce",
+      "type": "salesforce_records",
+      "emoji": "salesforce",
+      "next_channel_section_id": "L000000002",
+      "last_updated": 1730314413,
+      "channel_ids_page": {"channel_ids": [], "count": 0},
+      "is_redacted": false
+    },
+    {
+      "channel_section_id": "L000000002",
+      "name": "Slack Connect",
+      "type": "slack_connect",
+      "emoji": "",
+      "next_channel_section_id": "L000000003",
+      "last_updated": 1727770269,
+      "channel_ids_page": {"channel_ids": [], "count": 0},
+      "is_redacted": false
+    },
+    {
+      "channel_section_id": "L000000003",
+      "name": "",
+      "type": "stars",
+      "emoji": "",
+      "next_channel_section_id": "L000000004",
+      "last_updated": 1750259451,
+      "channel_ids_page": {"channel_ids": [], "count": 0},
+      "is_redacted": false
+    },
+    {
+      "channel_section_id": "L000000004",
+      "name": "Keep an eye",
+      "type": "standard",
+      "emoji": "",
+      "next_channel_section_id": "L000000005",
+      "last_updated": 1773054892,
+      "channel_ids_page": {
+        "channel_ids": ["C000000001", "D000000001", "C000000002", "D000000002", "G000000001"],
+        "count": 5
+      },
+      "is_redacted": false
+    },
+    {
+      "channel_section_id": "L000000005",
+      "name": "Channels",
+      "type": "channels",
+      "emoji": "",
+      "last_updated": 1750000000,
+      "channel_ids_page": {"channel_ids": [], "count": 0},
+      "is_redacted": false
+    },
+    {
+      "channel_section_id": "L000000006",
+      "name": "Direct Messages",
+      "type": "direct_messages",
+      "emoji": "",
+      "last_updated": 1750000000,
+      "channel_ids_page": {"channel_ids": [], "count": 0},
+      "is_redacted": false
+    },
+    {
+      "channel_section_id": "L000000007",
+      "name": "Recent Apps",
+      "type": "recent_apps",
+      "emoji": "",
+      "last_updated": 1750000000,
+      "channel_ids_page": {"channel_ids": [], "count": 0},
+      "is_redacted": false
+    },
+    {
+      "channel_section_id": "L000000008",
+      "name": "Agents",
+      "type": "agents",
+      "emoji": "",
+      "last_updated": 1750000000,
+      "channel_ids_page": {"channel_ids": [], "count": 0},
+      "is_redacted": false
+    }
+  ],
+  "count": 8,
+  "cursor": "",
+  "last_updated": 1773054892
+}

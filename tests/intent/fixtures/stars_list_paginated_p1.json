@@ -1,0 +1,7 @@
+{
+  "ok": true,
+  "items": [
+    {"type": "channel", "channel": "C000000003", "date_create": 1775726335}
+  ],
+  "response_metadata": {"next_cursor": "STARSPAGE2"}
+}

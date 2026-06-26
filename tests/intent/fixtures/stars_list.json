@@ -1,0 +1,10 @@
+{
+  "ok": true,
+  "items": [
+    {"type": "channel", "channel": "C000000003", "date_create": 1775726335},
+    {"type": "im",      "channel": "D000000003", "date_create": 1773765401},
+    {"type": "channel", "channel": "C000000004", "date_create": 1771411302},
+    {"type": "group",   "channel": "G000000002", "date_create": 1770000000},
+    {"type": "im",      "channel": "D000000004", "date_create": 1769000000}
+  ]
+}

@@ -296,3 +296,28 @@ class SlackCatchUpPayload(BaseModel):
     max_total: Annotated[int, Field(default=50, ge=1, le=500, description="Cap on total items returned across sections")]
     aggregate_threads: Annotated[bool, Field(default=False, description="If true, thread parents return summary instead of inline replies")]
     format: Annotated[str, Field(default="markdown", description="Output format: 'markdown' (default) or 'json'")]
+
+
+# ============================================================
+# slack_sections — surface user's sidebar sections (issue #26)
+# ============================================================
+
+
+class SlackSectionsPayload(BaseModel):
+    """Returns the user's Slack sidebar sections (user-created + Starred)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name_filter: Annotated[
+        str | None,
+        Field(
+            default=None,
+            min_length=1,
+            description=(
+                "Optional case-insensitive full-string match against section "
+                "names. Leading/trailing whitespace is stripped from both the "
+                "filter and section names before comparison. Omit to return "
+                "all sections. Returns an empty list if no section matches."
+            ),
+        ),
+    ]

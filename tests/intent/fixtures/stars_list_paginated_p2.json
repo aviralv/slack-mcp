@@ -1,0 +1,7 @@
+{
+  "ok": true,
+  "items": [
+    {"type": "im", "channel": "D000000003", "date_create": 1773765401}
+  ],
+  "response_metadata": {"next_cursor": ""}
+}

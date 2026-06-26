@@ -51,6 +51,7 @@ from slack_mcp.intent.schemas import (
     SlackCatchUpPayload,
     SlackLookupPayload,
     SlackReadPayload,
+    SlackSectionsPayload,
 )
 from slack_mcp.slack_client import SlackAPIError, SlackClient
 
@@ -61,6 +62,41 @@ from slack_mcp.slack_client import SlackAPIError, SlackClient
 _USER_ID_RE = re.compile(r"^[UW][A-Z0-9]{8,}$")
 # Mention form copied verbatim from slack_read message bodies.
 _MENTION_RE = re.compile(r"^<@([UW][A-Z0-9]{8,})>$")
+
+# Issue #26 — slack_sections. Paginate up to MAX_PAGES; Slack max page=1000.
+_SECTIONS_MAX_PAGES = 50
+_SECTIONS_PAGE_LIMIT = "1000"
+_USER_MEANINGFUL_SECTION_TYPES = {"standard", "stars"}
+# Slack's built-in (non-user-created) section types. Always dropped from
+# `slack_sections()` output; counted in `meta.dropped` per-type.
+_KNOWN_BUILTIN_SECTION_TYPES = {
+    "channels",
+    "direct_messages",
+    "slack_connect",
+    "salesforce_records",
+    "recent_apps",
+    "agents",
+}
+# Canonical name to synthesise when Slack returns an empty `name` field
+# for a known built-in section type. Only entries here are synthesised;
+# unknown types with empty name pass through as "".
+_BUILTIN_SECTION_NAMES = {"stars": "Starred"}
+# Maps `stars.list` items' authoritative `type` field to the 3-value enum
+# standardised in PRs #22/#24. Slack's API returns `group` for MPIMs here;
+# everywhere else in this codebase MPIMs are called `mpim`.
+_STARS_TYPE_TO_CHANNEL_TYPE = {
+    "channel": "channel",
+    "im": "im",
+    "group": "mpim",
+}
+# Slack channel ID prefix → channel_type. `G` is ambiguous in pre-2019
+# workspaces (legacy private channel) — caller-side disambiguation is
+# requested via the `disambiguation_required` flag on each member.
+_PREFIX_TO_CHANNEL_TYPE = {
+    "C": "channel",
+    "D": "im",
+    "G": "mpim",
+}
 
 
 @dataclass(frozen=True)
@@ -1422,6 +1458,293 @@ def _format_catch_up_markdown(payload: dict, since_unix: float) -> str:
     return "\n".join(parts)
 
 
+async def _slack_sections_impl(
+    ctx: Context,
+    payload: SlackSectionsPayload,
+) -> str:
+    """Return the user's Slack sidebar sections (issue #26).
+
+    Fuses two endpoints:
+      - ``users.channelSections.list`` for user-created sections and
+        the structural placeholder for the Starred section
+      - ``stars.list`` for the Starred section's members, called only
+        if the placeholder is present
+
+    Both endpoints are paginated. Filters to user-meaningful section
+    types (``standard`` + ``stars``); built-ins (`channels`,
+    `direct_messages`, `slack_connect`, etc.) are dropped and counted
+    in ``meta.dropped``.
+
+    Strict failure semantics: any underlying call failure or schema
+    drift raises ``ToolError``. See the spec at
+    ``docs/superpowers/specs/2026-06-24-slack-sections-design.md`` for
+    the full design rationale.
+    """
+    auth, config = _get_deps(ctx)
+
+    # ----- 1. Paginate channelSections.list -----
+    sections_raw = await _paginate_channel_sections(auth, config)
+
+    # ----- 2. Validate + categorise -----
+    standard_or_stars: list[dict] = []
+    dropped: list[dict] = []  # accumulated meta.dropped entries
+
+    # Group built-ins by type for counts in meta.dropped.
+    builtin_counts: dict[str, int] = {}
+    unknown_section_type_counts: dict[str, int] = {}
+    seen_stars_section_count = 0
+
+    for section in sections_raw:
+        # Schema-drift fail-loud: section must have id + type.
+        sid = section.get("channel_section_id")
+        stype = section.get("type")
+        if sid is None or stype is None:
+            raise ToolError(
+                "slack_sections: section is missing required field "
+                f"(channel_section_id={sid!r}, type={stype!r}); keys={sorted(section.keys())}"
+            )
+
+        if stype not in _USER_MEANINGFUL_SECTION_TYPES:
+            # Recognised built-in (channels/direct_messages/etc.) OR an
+            # unknown future Slack type. Either way: drop, count, label.
+            if stype in _KNOWN_BUILTIN_SECTION_TYPES:
+                builtin_counts[stype] = builtin_counts.get(stype, 0) + 1
+            else:
+                unknown_section_type_counts[stype] = (
+                    unknown_section_type_counts.get(stype, 0) + 1
+                )
+            continue
+
+        if stype == "stars":
+            seen_stars_section_count += 1
+            if seen_stars_section_count > 1:
+                # Multiple stars placeholders is a Slack bug. Keep the
+                # first; record the duplicates.
+                dropped.append({"kind": "duplicate_stars_section", "count": 1})
+                continue
+
+        standard_or_stars.append(section)
+
+    # ----- 3. Conditionally call stars.list -----
+    stars_section_present = any(s["type"] == "stars" for s in standard_or_stars)
+    stars_items: list[dict] = []
+    non_conv_stars_count = 0
+    malformed_star_count = 0
+
+    if stars_section_present:
+        stars_raw = await _paginate_stars(auth, config)
+        for item in stars_raw:
+            itype = item.get("type")
+            ich = item.get("channel")
+            if itype is None:
+                malformed_star_count += 1
+                continue
+            if itype not in _STARS_TYPE_TO_CHANNEL_TYPE:
+                # `message` / `file` / future non-conversation types
+                non_conv_stars_count += 1
+                continue
+            if not ich:
+                malformed_star_count += 1
+                continue
+            stars_items.append(item)
+
+    # ----- 4. Build the output sections list, in source order -----
+    out_sections: list[dict] = []
+    for section in standard_or_stars:
+        if section["type"] == "stars":
+            if not stars_items:
+                # Skip empty-stars wrapper entirely (per spec edge case)
+                continue
+            members = [_normalize_star_member(i) for i in stars_items]
+        else:
+            # `standard` — members from channel_ids_page
+            page = section.get("channel_ids_page") or {}
+            ids = page.get("channel_ids") or []
+            members = []
+            for cid in ids:
+                normalised = _normalize_section_member(cid)
+                if normalised is None:
+                    # Unknown prefix; drop + count
+                    prefix = cid[:1] if cid else ""
+                    dropped.append({
+                        "kind": f"unknown_id_prefix:{prefix}",
+                        "count": 1,
+                    })
+                    continue
+                members.append(normalised)
+
+        out_sections.append({
+            "id": section["channel_section_id"],
+            "name": _resolve_section_name(section),
+            "section_type": section["type"],
+            "members": members,
+        })
+
+    # ----- 5. Apply name_filter (case-insensitive, whitespace-stripped) -----
+    if payload.name_filter is not None:
+        needle = payload.name_filter.strip().casefold()
+        out_sections = [
+            s for s in out_sections
+            if s["name"].strip().casefold() == needle
+        ]
+
+    # ----- 6. Assemble meta.dropped -----
+    if stars_section_present:
+        dropped.append({
+            "kind": "non_conversation_stars",
+            "count": non_conv_stars_count,
+        })
+    if malformed_star_count > 0:
+        dropped.append({
+            "kind": "malformed_star_item",
+            "count": malformed_star_count,
+        })
+    for builtin_type, count in builtin_counts.items():
+        dropped.append({
+            "kind": f"builtin_section:{builtin_type}",
+            "count": count,
+        })
+    for unk_type, count in unknown_section_type_counts.items():
+        dropped.append({
+            "kind": f"unknown_section_type:{unk_type}",
+            "count": count,
+        })
+
+    return _wrap_untrusted(_json.dumps({
+        "type": "sections",
+        "sections": out_sections,
+        "meta": {"dropped": dropped},
+    }, indent=2))
+
+
+# ----- internal helpers (private to _slack_sections_impl) -----
+
+
+async def _paginate_channel_sections(auth, config) -> list[dict]:
+    """Loop on cursor until exhausted; accumulate section list.
+
+    Slack returns `cursor` and/or `response_metadata.next_cursor`; both
+    are checked. Bounded by ``_SECTIONS_MAX_PAGES`` (runaway guard).
+
+    Slack's ``users.channelSections.list`` returns a non-advancing
+    cursor on workspaces that fit in a single page (the cursor is a
+    stable token, not a "more data" signal). The probe captured during
+    brainstorming showed exactly this. Without explicit detection the
+    loop would re-fetch the same page until ``_SECTIONS_MAX_PAGES``
+    runs out, accumulating duplicates. Strategy: after each fetch,
+    track which cursors we've already requested. If the server returns
+    a cursor we've already sent (or the same one we just sent), it has
+    no more data; break and DON'T accumulate the page (it's a duplicate
+    of the prior fetch).
+    """
+    out: list[dict] = []
+    requested_cursors: set[str] = set()
+    cursor: str | None = None
+    for _ in range(_SECTIONS_MAX_PAGES):
+        kwargs = {"limit": _SECTIONS_PAGE_LIMIT}
+        if cursor:
+            kwargs["cursor"] = cursor
+            requested_cursors.add(cursor)
+        data = await _slack_call(
+            auth, config, "users.channelSections.list", **kwargs,
+        )
+        if "channel_sections" not in data:
+            raise ToolError(
+                "slack_sections: users.channelSections.list response missing "
+                f"`channel_sections` key; got keys={sorted(data.keys())}"
+            )
+        next_cursor = (
+            (data.get("response_metadata") or {}).get("next_cursor")
+            or data.get("cursor")
+        )
+        # If the server gave us back a cursor we've already requested,
+        # this page is a re-emission of an earlier page — drop it and
+        # break. Otherwise accumulate.
+        if next_cursor and next_cursor in requested_cursors:
+            break
+        out.extend(data["channel_sections"])
+        if not next_cursor:
+            break
+        cursor = next_cursor
+    return out
+
+
+async def _paginate_stars(auth, config) -> list[dict]:
+    """Loop on next_cursor until exhausted; accumulate stars list.
+
+    Same defensive non-advancing-cursor guard as
+    ``_paginate_channel_sections``.
+    """
+    out: list[dict] = []
+    requested_cursors: set[str] = set()
+    cursor: str | None = None
+    for _ in range(_SECTIONS_MAX_PAGES):
+        kwargs = {"limit": _SECTIONS_PAGE_LIMIT}
+        if cursor:
+            kwargs["cursor"] = cursor
+            requested_cursors.add(cursor)
+        data = await _slack_call(auth, config, "stars.list", **kwargs)
+        if "items" not in data:
+            raise ToolError(
+                "slack_sections: stars.list response missing `items` key; "
+                f"got keys={sorted(data.keys())}"
+            )
+        next_cursor = (data.get("response_metadata") or {}).get("next_cursor")
+        if next_cursor and next_cursor in requested_cursors:
+            break
+        out.extend(data["items"])
+        if not next_cursor:
+            break
+        cursor = next_cursor
+    return out
+
+
+def _normalize_star_member(item: dict) -> dict:
+    """Normalize a stars.list item into the response member shape.
+
+    Uses the API's authoritative `type` field (channel/im/group) → the
+    3-value enum. `disambiguation_required` is true only for the legacy
+    G prefix (group type maps to mpim but a G-prefix could still be a
+    private channel in pre-2019 workspaces).
+    """
+    cid = item["channel"]
+    api_type = item["type"]
+    channel_type = _STARS_TYPE_TO_CHANNEL_TYPE[api_type]
+    return {
+        "id": cid,
+        "channel_type": channel_type,
+        "disambiguation_required": cid.startswith("G"),
+    }
+
+
+def _normalize_section_member(cid: str) -> dict | None:
+    """Normalize a channelSections.list member ID using prefix-mapping.
+
+    Returns None for unknown prefixes (caller drops + counts in meta).
+    """
+    if not cid:
+        return None
+    prefix = cid[:1]
+    if prefix not in _PREFIX_TO_CHANNEL_TYPE:
+        return None
+    return {
+        "id": cid,
+        "channel_type": _PREFIX_TO_CHANNEL_TYPE[prefix],
+        "disambiguation_required": prefix == "G",
+    }
+
+
+def _resolve_section_name(section: dict) -> str:
+    """Preserve Slack-provided name; synthesise canonical built-in label
+    only when Slack returned an empty string. Survives localisation and
+    user-customised names.
+    """
+    name = (section.get("name") or "").strip()
+    if name:
+        return name
+    return _BUILTIN_SECTION_NAMES.get(section["type"], "")
+
+
 def register_reads(mcp: FastMCP) -> None:
     """Register all read-side intent tools."""
 
@@ -1494,6 +1817,26 @@ def register_reads(mcp: FastMCP) -> None:
             payload.format,
             payload.until,
         )
+
+    @mcp.tool(
+        annotations={"readOnlyHint": True, "openWorldHint": True},
+        meta={"anthropic/alwaysLoad": True, "anthropic/searchHint": "list the user's Slack sidebar sections (custom sections + Starred)"},
+    )
+    async def slack_sections(
+        ctx: Context,
+        payload: Annotated[
+            SlackSectionsPayload,
+            "Returns the user's sidebar sections (user-created custom sections + "
+            "synthetic Starred from stars.list). Optional `name_filter` does a "
+            "case-insensitive full-string match with whitespace stripped. Built-in "
+            "Slack section types (channels, direct_messages, etc.) are dropped — "
+            "their counts surface in `meta.dropped`. Each member carries a "
+            "`disambiguation_required` flag: true for legacy G-prefix IDs that "
+            "could be either MPIM or private channel.",
+        ],
+    ) -> str:
+        """List the user's Slack sidebar sections (custom + Starred)."""
+        return await _slack_sections_impl(ctx, payload)
 
     @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})
     async def slack_lookup(

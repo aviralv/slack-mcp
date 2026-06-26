@@ -304,3 +304,40 @@ class TestSlackCatchUpPayload:
         # Same min_length=1 rule as `since`.
         with pytest.raises(ValidationError):
             self.ta.validate_python({"since": "1d", "until": ""})
+
+
+class TestSlackSectionsPayload:
+    """Schema for slack_sections() — optional case-insensitive name filter.
+
+    The whitespace-strip and casefold semantics happen in the impl, not
+    in the schema. The schema only validates the field exists and is
+    non-empty when given.
+    """
+
+    def test_empty_payload_valid(self):
+        from slack_mcp.intent.schemas import SlackSectionsPayload
+
+        payload = SlackSectionsPayload()
+        assert payload.name_filter is None
+
+    def test_name_filter_string_valid(self):
+        from slack_mcp.intent.schemas import SlackSectionsPayload
+
+        payload = SlackSectionsPayload(name_filter="Keep an eye")
+        assert payload.name_filter == "Keep an eye"
+
+    def test_name_filter_empty_string_rejected(self):
+        from pydantic import ValidationError
+
+        from slack_mcp.intent.schemas import SlackSectionsPayload
+
+        with pytest.raises(ValidationError):
+            SlackSectionsPayload(name_filter="")
+
+    def test_extra_fields_rejected(self):
+        from pydantic import ValidationError
+
+        from slack_mcp.intent.schemas import SlackSectionsPayload
+
+        with pytest.raises(ValidationError):
+            SlackSectionsPayload(name_filter="x", random_field="y")

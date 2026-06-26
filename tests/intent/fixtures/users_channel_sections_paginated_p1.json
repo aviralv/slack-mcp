@@ -1,0 +1,17 @@
+{
+  "ok": true,
+  "channel_sections": [
+    {
+      "channel_section_id": "L000000004",
+      "name": "Keep an eye",
+      "type": "standard",
+      "emoji": "",
+      "last_updated": 1773054892,
+      "channel_ids_page": {"channel_ids": ["C000000001"], "count": 1},
+      "is_redacted": false
+    }
+  ],
+  "count": 2,
+  "cursor": "PAGE2CURSOR",
+  "response_metadata": {"next_cursor": "PAGE2CURSOR"}
+}
