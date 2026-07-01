@@ -24,8 +24,10 @@ from slack_mcp.intent._helpers import (
     CATCH_UP_SEMAPHORE,
     MAX_CHANNELS_TO_SCAN,
     MAX_MENTIONS_TO_RESOLVE,
+    _attachments_json,
     _catch_up_search_date,
     _clamp,
+    _files_json,
     _format_messages_json,
     _format_ts,
     _format_ts_date,
@@ -37,6 +39,7 @@ from slack_mcp.intent._helpers import (
     _resolve_user_names,
     _slack_call,
     _slack_call_with_client,
+    _unescape_slack_text,
     _wrap_untrusted,
 )
 from slack_mcp.intent.schemas import (
@@ -114,6 +117,26 @@ class _ThreadResolution:
     retry_after_s: int | None = None
 
 
+# slack_read message-dict shape (issue #29). Prior inline builders emitted
+# only {ts, user_id, user_name, text, ...} and silently dropped attachments
+# and files — hiding forwarded-message content (which arrives as
+# attachments[is_msg_unfurl]=true) from every read-tool consumer. Callers
+# add the two fields via the _attachments_json / _files_json helpers on the
+# messages they build, matching the existing _format_messages_json shape.
+def _read_extras(m: dict) -> dict:
+    """Return {attachments?, files?} for a Slack message, empty if neither present."""
+    extras: dict = {}
+    attachments = m.get("attachments", [])
+    if attachments:
+        att_list = _attachments_json(attachments)
+        if att_list:
+            extras["attachments"] = att_list
+    files = m.get("files", [])
+    if files:
+        extras["files"] = _files_json(files)
+    return extras
+
+
 async def _slack_search_impl(
     ctx: Context,
     query: str,
@@ -173,7 +196,7 @@ async def _slack_search_impl(
                 "channel_name": channel_name,
                 "channel_type": channel_type,
                 "user": m.get("username", m.get("user", "unknown")),
-                "text": m.get("text", ""),
+                "text": _unescape_slack_text(m.get("text", "")),
                 "ts": m.get("ts", ""),
                 "permalink": m.get("permalink", ""),
             })
@@ -237,7 +260,7 @@ async def _slack_saved_impl(
                         )
                     except Exception:
                         entry["user_name"] = user_id
-                    entry["text"] = msgs[0].get("text", "")[:200]
+                    entry["text"] = _unescape_slack_text(msgs[0].get("text", ""))[:200]
             except Exception:
                 pass
         out.append(entry)
@@ -292,9 +315,10 @@ async def _slack_read_impl(
                     "ts": m.get("ts", ""),
                     "user_id": m.get("user", ""),
                     "user_name": users.get(m.get("user", ""), m.get("user", "")),
-                    "text": m.get("text", ""),
+                    "text": _unescape_slack_text(m.get("text", "")),
                     "thread_ts": m.get("thread_ts"),
                     "reply_count": m.get("reply_count", 0),
+                    **_read_extras(m),
                 }
                 for m in messages
             ],
@@ -364,9 +388,10 @@ async def _slack_read_impl(
                         "ts": m.get("ts", ""),
                         "user_id": m.get("user", ""),
                         "user_name": users.get(m.get("user", ""), m.get("user", "")),
-                        "text": m.get("text", ""),
+                        "text": _unescape_slack_text(m.get("text", "")),
                         "thread_ts": m.get("thread_ts"),
                         "reply_count": m.get("reply_count", 0),
+                        **_read_extras(m),
                     }
                     for m in msgs
                 ],
@@ -398,7 +423,8 @@ async def _slack_read_impl(
                     "ts": m.get("ts", ""),
                     "user_id": m.get("user", ""),
                     "user_name": users.get(m.get("user", ""), m.get("user", "")),
-                    "text": m.get("text", ""),
+                    "text": _unescape_slack_text(m.get("text", "")),
+                    **_read_extras(m),
                 }
                 for m in messages
             ],
@@ -477,7 +503,8 @@ async def _slack_read_impl(
                 "ts": m.get("ts", ""),
                 "user_id": uid,
                 "user_name": users.get(uid, uid),
-                "text": m.get("text", ""),
+                "text": _unescape_slack_text(m.get("text", "")),
+                **_read_extras(m),
             }
 
         return _wrap_untrusted(_json.dumps({
@@ -1041,7 +1068,7 @@ async def _slack_catch_up_impl(
                     "thread_ts": m.get("thread_ts") or ts,
                     "author_id": m.get("user", "") or "",
                     "author_username": m.get("username", "") or "",
-                    "text": m.get("text", "") or "",
+                    "text": _unescape_slack_text(m.get("text", "") or ""),
                     "trigger": trigger,
                 })
             return out
@@ -1339,7 +1366,8 @@ async def _slack_catch_up_impl(
                         "ts": msg.get("ts", ""),
                         "user_id": msg.get("user", ""),
                         "user_name": users.get(msg.get("user", ""), msg.get("user", "")),
-                        "text": msg.get("text", ""),
+                        "text": _unescape_slack_text(msg.get("text", "")),
+                        **_read_extras(msg),
                     }
                     if msg.get("reply_count", 0) > 0:
                         base["thread_summary"] = {

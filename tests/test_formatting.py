@@ -8,10 +8,13 @@ Slack API connection.
 import pytest
 
 from slack_mcp.intent._helpers import (
+    _attachments_json,
+    _files_json,
     _format_attachments,
     _format_files_inline,
     _format_message,
     _format_messages_json,
+    _unescape_slack_text,
     _wrap_untrusted,
 )
 
@@ -326,3 +329,138 @@ class TestFormatMessagesJson:
         ]
         result = _format_messages_json(msgs)
         assert "attachments" not in result[0]
+
+
+# ─── _unescape_slack_text ──────────────────────────────────────────────
+
+
+class TestUnescapeSlackText:
+    """Issue #29 — Slack transports `<`, `>`, `&` in user-typed text as
+    `&lt;`, `&gt;`, `&amp;` to keep mention (`<@U…>`) and URL (`<http…>`)
+    syntax parseable. The rendering surface has to decode back — most
+    visibly for `rich_text_quote` blocks, which Slack folds into `.text`
+    as `&gt; `-prefixed lines."""
+
+    def test_bare_gt(self):
+        assert _unescape_slack_text("&gt; quoted line") == "> quoted line"
+
+    def test_bare_lt(self):
+        assert _unescape_slack_text("a &lt; b") == "a < b"
+
+    def test_bare_amp(self):
+        assert _unescape_slack_text("A &amp; B") == "A & B"
+
+    def test_multiple_in_one_string(self):
+        assert _unescape_slack_text("&gt; 1 &lt; 2 &amp; 3") == "> 1 < 2 & 3"
+
+    def test_amp_gt_is_single_pass(self):
+        """`&amp;gt;` must decode to `&gt;` (literal), not `>` — otherwise
+        a user who typed `&gt;` in composer would get their literal string
+        silently rewritten to a blockquote marker. Regex sub in one pass
+        prevents the double-decode a sequential .replace() would produce.
+        """
+        assert _unescape_slack_text("&amp;gt;") == "&gt;"
+        assert _unescape_slack_text("&amp;lt;") == "&lt;"
+        assert _unescape_slack_text("&amp;amp;") == "&amp;"
+
+    def test_empty_and_none_safe(self):
+        assert _unescape_slack_text("") == ""
+        # Downstream callers pass msg.get("text", "") — the "" default
+        # keeps us out of the truthy path, so the None branch isn't
+        # exercised in practice, but the guard is worth having.
+        assert _unescape_slack_text(None) is None  # type: ignore[arg-type]
+
+    def test_non_slack_entities_untouched(self):
+        """Other HTML entities are left alone — Slack only emits the three."""
+        assert _unescape_slack_text("&quot;hi&quot;") == "&quot;hi&quot;"
+        assert _unescape_slack_text("&nbsp;") == "&nbsp;"
+
+    def test_format_message_unescapes_text(self):
+        """_format_message applies the unescape to .text output."""
+        msg = {
+            "user": "U1",
+            "text": "&gt; quoted line\nreply here",
+            "ts": "1700000000.000000",
+        }
+        result = _format_message(msg)
+        assert "> quoted line" in result
+        assert "&gt;" not in result
+
+    def test_format_messages_json_unescapes_text(self):
+        """_format_messages_json applies the unescape to .text output."""
+        msgs = [{"user": "U1", "text": "a &amp; b", "ts": "1.0"}]
+        result = _format_messages_json(msgs)
+        assert result[0]["text"] == "a & b"
+
+    def test_format_attachments_unescapes_text(self):
+        """_format_attachments unescapes attachment text (forwarded content
+        can carry &gt; too — the fold-into-text pattern applies inside
+        message_share attachments as well)."""
+        att = {
+            "is_msg_unfurl": True,
+            "author_name": "Bob",
+            "text": "quoting &gt; something",
+        }
+        result = _format_attachments([att])
+        assert "> something" in result
+        assert "&gt;" not in result
+
+
+# ─── _attachments_json / _files_json (extracted helpers) ───────────────
+
+
+class TestAttachmentsJson:
+    """Extracted helper — used both by _format_messages_json and by
+    slack_read's four inline dict-builders (issue #29). Keep the
+    contract narrow so both call sites stay in sync."""
+
+    def test_forwarded_message(self):
+        result = _attachments_json([
+            {
+                "is_msg_unfurl": True,
+                "author_name": "Gerrit",
+                "channel_name": "team-nova",
+                "text": "the quoted message",
+                "from_url": "https://slack.com/archives/C1/p1",
+            }
+        ])
+        assert len(result) == 1
+        att = result[0]
+        assert att["is_msg_unfurl"] is True
+        assert att["author_name"] == "Gerrit"
+        assert att["channel_name"] == "team-nova"
+        assert att["text"] == "the quoted message"
+        assert att["from_url"] == "https://slack.com/archives/C1/p1"
+
+    def test_unescapes_attachment_text(self):
+        """Same reasoning as _format_attachments: forwarded content can
+        carry `&gt;` and needs decoding before it hits the consumer."""
+        result = _attachments_json([
+            {"is_msg_unfurl": True, "author_name": "Bob", "text": "line1\n&gt; line2"}
+        ])
+        assert result[0]["text"] == "line1\n> line2"
+
+    def test_empty_attachment_filtered(self):
+        """Attachments with no text/fallback/title dropped (matches the
+        _format_attachments filter contract)."""
+        assert _attachments_json([{"color": "#FF0000"}]) == []
+
+    def test_falsy_keys_dropped(self):
+        """Allowlisted fields with falsy values (empty string, None) are
+        stripped from the output dict — same shape guarantee as before
+        the extraction."""
+        result = _attachments_json([
+            {"text": "hi", "author_name": "", "service_name": None, "title": "T"}
+        ])
+        assert result[0] == {"text": "hi", "title": "T"}
+
+
+class TestFilesJson:
+    def test_shape(self):
+        result = _files_json([
+            {"id": "F1", "name": "a.pdf", "filetype": "pdf", "size": 42}
+        ])
+        assert result == [{"id": "F1", "name": "a.pdf", "filetype": "pdf", "size": 42}]
+
+    def test_empty_list(self):
+        assert _files_json([]) == []

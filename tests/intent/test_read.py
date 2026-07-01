@@ -342,3 +342,215 @@ class TestSlackReadLink:
         data = _parse(result)
         assert data["message"] is None
         assert data["thread"] is None
+
+
+# ─── Issue #29: slack_read must not drop attachments/files ─────────────
+#
+# Reproducer: Slack's "Forward this message" UI transports the quoted
+# content in `attachments[]` with `is_msg_unfurl=True`, NOT in `.text`.
+# The four inline dict-builders previously emitted only
+# {ts, user_id, user_name, text, ...} — silently dropping attachments
+# and files. Every consumer of slack_read saw the added-by-forwarder
+# text ("What do you think?") with zero context about what was quoted.
+#
+# The fixtures below shape a real conversations.history payload
+# (captured 2026-07-01 from the mpdm channel named in the issue) into
+# minimal-but-representative test inputs. Coverage: all four
+# _slack_read_impl variants (ReadChannel, ReadChannels, ReadThread,
+# ReadLink) — each must round-trip attachments+files through JSON out.
+
+
+# Minimal shape mirroring a Slack "Forward this message" attachment
+_FORWARDED_ATTACHMENT = {
+    "is_msg_unfurl": True,
+    "is_share": True,
+    "author_id": "U04LD7K4KAT",
+    "author_name": "Gerrit Mewes",
+    "channel_id": "D07V40BG85R",
+    "text": "Hey Bawa - what would be the scope of the intro meeting?",
+    "fallback": "[July 1st, 2026 8:40 AM] gerrit.mewes: Hey Bawa - what would be the scope…",
+    "from_url": "https://leanix.slack.com/archives/D07V40BG85R/p1782888025328189",
+}
+
+_FORWARDED_MSG = {
+    "user": "U0758FZ12T1",
+    "text": "What do you think?",
+    "ts": "1782889639.716979",
+    "attachments": [_FORWARDED_ATTACHMENT],
+}
+
+_MSG_WITH_FILE = {
+    "user": "U1",
+    "text": "Here's the deck",
+    "ts": "1782890000.000000",
+    "files": [{"id": "F999", "name": "deck.pdf", "filetype": "pdf", "size": 51200}],
+}
+
+
+class TestReadEmitsAttachmentsAndFiles:
+    """Issue #29 — attachments+files must survive the JSON round-trip
+    through every slack_read variant."""
+
+    async def test_channel_variant_surfaces_forwarded_attachment(self, mock_ctx):
+        payload = ReadChannel(source="channel", channel="C07UGD70A0G", limit=5)
+
+        async def fake_call(auth, config, method, **kwargs):
+            if method == "conversations.history":
+                return {"messages": [_FORWARDED_MSG], "has_more": False}
+            if method == "users.info":
+                return {"user": {"profile": {"real_name": "Bawa"}}}
+            return {}
+
+        with patch("slack_mcp.intent.reads._slack_call", new_callable=AsyncMock, side_effect=fake_call):
+            result = await _slack_read_impl(mock_ctx, payload)
+
+        data = _parse(result)
+        msg = data["messages"][0]
+        assert msg["text"] == "What do you think?"
+        assert "attachments" in msg, "slack_read must not drop attachments (issue #29)"
+        att = msg["attachments"][0]
+        assert att["is_msg_unfurl"] is True
+        assert att["author_name"] == "Gerrit Mewes"
+        assert att["text"].startswith("Hey Bawa")
+        assert att["from_url"].startswith("https://leanix.slack.com/archives/")
+
+    async def test_channel_variant_surfaces_files(self, mock_ctx):
+        payload = ReadChannel(source="channel", channel="C001", limit=5)
+
+        async def fake_call(auth, config, method, **kwargs):
+            if method == "conversations.history":
+                return {"messages": [_MSG_WITH_FILE], "has_more": False}
+            if method == "users.info":
+                return {"user": {"profile": {"real_name": "Alice"}}}
+            return {}
+
+        with patch("slack_mcp.intent.reads._slack_call", new_callable=AsyncMock, side_effect=fake_call):
+            result = await _slack_read_impl(mock_ctx, payload)
+
+        data = _parse(result)
+        msg = data["messages"][0]
+        assert msg["files"] == [
+            {"id": "F999", "name": "deck.pdf", "filetype": "pdf", "size": 51200}
+        ]
+
+    async def test_channels_variant_surfaces_forwarded_attachment(self, mock_ctx):
+        payload = ReadChannels(
+            source="channels", channels=["C07UGD70A0G"],
+            limit_per_channel=5,
+        )
+        auth = mock_ctx.request_context.lifespan_context["auth"]
+        auth.get_credentials.return_value = ("xoxc", "d")
+
+        async def fake_api(method, **kwargs):
+            if method == "conversations.history":
+                return {"messages": [_FORWARDED_MSG]}
+            if method == "conversations.info":
+                return {"channel": {"name": "mpdm-x"}}
+            if method == "users.info":
+                return {"user": {"profile": {"real_name": "Bawa"}}}
+            return {}
+
+        with patch("slack_mcp.intent.reads.SlackClient") as MockClient:
+            client_instance = AsyncMock()
+            client_instance.api_call = AsyncMock(side_effect=fake_api)
+            MockClient.return_value.__aenter__ = AsyncMock(return_value=client_instance)
+            MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
+
+            result = await _slack_read_impl(mock_ctx, payload)
+
+        data = _parse(result)
+        msg = data["channels"]["C07UGD70A0G"]["messages"][0]
+        assert "attachments" in msg, "slack_read source='channels' must not drop attachments"
+        assert msg["attachments"][0]["author_name"] == "Gerrit Mewes"
+
+    async def test_thread_variant_surfaces_forwarded_attachment(self, mock_ctx):
+        from slack_mcp.intent.schemas import ReadThread
+        payload = ReadThread(
+            source="thread", channel="C001", thread_ts="1782889639.716979",
+        )
+
+        async def fake_call(auth, config, method, **kwargs):
+            if method == "conversations.replies":
+                return {"messages": [_FORWARDED_MSG]}
+            if method == "users.info":
+                return {"user": {"profile": {"real_name": "Bawa"}}}
+            return {}
+
+        with patch("slack_mcp.intent.reads._slack_call", new_callable=AsyncMock, side_effect=fake_call):
+            result = await _slack_read_impl(mock_ctx, payload)
+
+        data = _parse(result)
+        msg = data["messages"][0]
+        assert "attachments" in msg, "slack_read source='thread' must not drop attachments"
+        assert msg["attachments"][0]["is_msg_unfurl"] is True
+
+    async def test_link_variant_surfaces_forwarded_attachment(self, mock_ctx):
+        from slack_mcp.intent.schemas import ReadLink
+        payload = ReadLink(
+            source="link",
+            url="https://leanix.slack.com/archives/C07UGD70A0G/p1782889639716979",
+        )
+
+        async def fake_call(auth, config, method, **kwargs):
+            if method == "conversations.history":
+                return {"messages": [_FORWARDED_MSG]}
+            if method == "users.info":
+                return {"user": {"profile": {"real_name": "Bawa"}}}
+            return {}
+
+        with patch("slack_mcp.intent.reads._slack_call", new_callable=AsyncMock, side_effect=fake_call):
+            result = await _slack_read_impl(mock_ctx, payload)
+
+        data = _parse(result)
+        assert data["message"] is not None
+        assert "attachments" in data["message"], "slack_read source='link' must not drop attachments"
+        assert data["message"]["attachments"][0]["author_name"] == "Gerrit Mewes"
+
+    async def test_regression_no_attachments_key_when_none(self, mock_ctx):
+        """Messages without attachments/files should not gain an empty key —
+        the filter contract is 'omit when absent' (matches
+        _format_messages_json behaviour)."""
+        payload = ReadChannel(source="channel", channel="C001", limit=5)
+
+        async def fake_call(auth, config, method, **kwargs):
+            if method == "conversations.history":
+                return {"messages": [
+                    {"user": "U1", "text": "plain message", "ts": "1.0"}
+                ], "has_more": False}
+            if method == "users.info":
+                return {"user": {"profile": {"real_name": "Alice"}}}
+            return {}
+
+        with patch("slack_mcp.intent.reads._slack_call", new_callable=AsyncMock, side_effect=fake_call):
+            result = await _slack_read_impl(mock_ctx, payload)
+
+        data = _parse(result)
+        msg = data["messages"][0]
+        assert "attachments" not in msg
+        assert "files" not in msg
+
+    async def test_channel_variant_unescapes_text(self, mock_ctx):
+        """rich_text_quote content is folded by Slack into `.text` as
+        `&gt; ` prefixed lines — verify slack_read decodes to `> `."""
+        payload = ReadChannel(source="channel", channel="C001", limit=5)
+
+        async def fake_call(auth, config, method, **kwargs):
+            if method == "conversations.history":
+                return {"messages": [
+                    {
+                        "user": "U1",
+                        "text": "Reply text\n&gt; original line one\n&gt; original line two",
+                        "ts": "1.0",
+                    }
+                ], "has_more": False}
+            if method == "users.info":
+                return {"user": {"profile": {"real_name": "Alice"}}}
+            return {}
+
+        with patch("slack_mcp.intent.reads._slack_call", new_callable=AsyncMock, side_effect=fake_call):
+            result = await _slack_read_impl(mock_ctx, payload)
+
+        data = _parse(result)
+        text = data["messages"][0]["text"]
+        assert "> original line one" in text
+        assert "&gt;" not in text

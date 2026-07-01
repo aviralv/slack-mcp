@@ -225,6 +225,24 @@ def _format_ts_date(ts: float) -> str:
         return str(ts)
 
 
+# Slack transports literal <, >, & in user-typed content as &lt;, &gt;, &amp;
+# to keep <@U…> mention and <http://…> URL syntax parseable. Every rendering
+# surface has to decode these back — otherwise rich_text_quote blocks (which
+# Slack folds into `.text` as &gt;-prefixed lines) render as `&gt;` instead of
+# `>`, and any user-typed `<` or `&` shows up escaped. Regex over sequential
+# .replace() so `&amp;gt;` decodes to `&gt;` (single pass) rather than `>`
+# (double-decode).
+_HTML_ENTITY_RE = re.compile(r"&(amp|lt|gt);")
+_HTML_ENTITY_MAP = {"amp": "&", "lt": "<", "gt": ">"}
+
+
+def _unescape_slack_text(text: str) -> str:
+    """Decode &amp;/&lt;/&gt; in Slack-escaped text back to literal form."""
+    if not text:
+        return text
+    return _HTML_ENTITY_RE.sub(lambda m: _HTML_ENTITY_MAP[m.group(1)], text)
+
+
 _NAMED_REACTIONS = {"white_check_mark", "heavy_check_mark", "+1", "thumbsup"}
 
 # slack_catch_up tuning
@@ -241,7 +259,7 @@ def _format_attachments(attachments: list[dict]) -> str:
         service = att.get("service_name", "")
         title = att.get("title", "")
         url = att.get("title_link") or att.get("from_url", "")
-        text = att.get("text") or att.get("fallback", "")
+        text = _unescape_slack_text(att.get("text") or att.get("fallback", ""))
         author = att.get("author_name", "")
         ch_name = att.get("channel_name") or att.get("channel_id", "")
 
@@ -288,6 +306,37 @@ def _format_files_inline(files: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def _attachments_json(attachments: list[dict]) -> list[dict]:
+    """Filter attachments to renderable ones and pick allowlisted fields for JSON output.
+
+    Extracted from _format_messages_json so slack_read's inline builders can
+    emit the same shape without duplicating the allowlist / filter rule.
+    """
+    return [
+        {k: v for k, v in {
+            "is_msg_unfurl": att.get("is_msg_unfurl"),
+            "author_name": att.get("author_name"),
+            "channel_name": att.get("channel_name"),
+            "text": _unescape_slack_text(att.get("text") or att.get("fallback") or ""),
+            "from_url": att.get("from_url"),
+            "service_name": att.get("service_name"),
+            "title": att.get("title"),
+            "title_link": att.get("title_link"),
+        }.items() if v}
+        for att in attachments
+        if att.get("text") or att.get("fallback") or att.get("title")
+    ]
+
+
+def _files_json(files: list[dict]) -> list[dict]:
+    """Pick the file fields we surface for JSON output."""
+    return [
+        {"id": f.get("id"), "name": f.get("name"),
+         "filetype": f.get("filetype"), "size": f.get("size")}
+        for f in files
+    ]
+
+
 def _wrap_untrusted(content: str) -> str:
     """Wrap tool output in prompt-injection-defense delimiters."""
     return (
@@ -304,7 +353,7 @@ def _format_message(msg: dict, users: dict | None = None, show_thread_hint: bool
     if users and user_id in users:
         user_name = users[user_id]
 
-    text = msg.get("text", "")
+    text = _unescape_slack_text(msg.get("text", ""))
     ts = msg.get("ts", "")
     thread_ts = msg.get("thread_ts")
     reply_count = msg.get("reply_count", 0)
@@ -358,7 +407,7 @@ def _format_messages_json(messages: list[dict], users: dict | None = None) -> li
             "ts": msg.get("ts", ""),
             "user_id": user_id,
             "user_name": users.get(user_id, user_id) if users else user_id,
-            "text": msg.get("text", ""),
+            "text": _unescape_slack_text(msg.get("text", "")),
         }
         thread_ts = msg.get("thread_ts")
         if thread_ts:
@@ -374,29 +423,12 @@ def _format_messages_json(messages: list[dict], users: dict | None = None) -> li
             ]
         attachments = msg.get("attachments", [])
         if attachments:
-            att_list = [
-                {k: v for k, v in {
-                    "is_msg_unfurl": att.get("is_msg_unfurl"),
-                    "author_name": att.get("author_name"),
-                    "channel_name": att.get("channel_name"),
-                    "text": att.get("text") or att.get("fallback"),
-                    "from_url": att.get("from_url"),
-                    "service_name": att.get("service_name"),
-                    "title": att.get("title"),
-                    "title_link": att.get("title_link"),
-                }.items() if v}
-                for att in attachments
-                if att.get("text") or att.get("fallback") or att.get("title")
-            ]
+            att_list = _attachments_json(attachments)
             if att_list:
                 entry["attachments"] = att_list
         files = msg.get("files", [])
         if files:
-            entry["files"] = [
-                {"id": f.get("id"), "name": f.get("name"),
-                 "filetype": f.get("filetype"), "size": f.get("size")}
-                for f in files
-            ]
+            entry["files"] = _files_json(files)
         result.append(entry)
     return result
 
