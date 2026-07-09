@@ -1817,7 +1817,14 @@ def register_reads(mcp: FastMCP) -> None:
 
     @mcp.tool(
         annotations={"readOnlyHint": True, "openWorldHint": True},
-        meta={"anthropic/alwaysLoad": True, "anthropic/searchHint": "what did I miss on Slack since X — DMs, mentions, channel activity"},
+        meta={
+            "anthropic/alwaysLoad": True,
+            "anthropic/searchHint": "what did I miss on Slack since X — DMs, mentions, channel activity",
+            # Raise the persist-to-disk threshold so busy-day payloads (multi-channel
+            # activity + DMs + mentions) reach the client intact instead of being
+            # replaced with a file reference. See issue #31.
+            "anthropic/maxResultSizeChars": 500000,
+        },
     )
     async def slack_catch_up(
         ctx: Context,

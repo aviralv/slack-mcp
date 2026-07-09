@@ -203,3 +203,27 @@ class TestChannelActivityReadStateFilter:
         assert "C-MEMBER-READ" not in history_calls
         assert "C-MEMBER-UNREAD" in history_calls
 
+
+class TestSlackCatchUpMaxResultSize:
+    """Issue #31: without the ``anthropic/maxResultSizeChars`` annotation,
+    Claude Code replaces oversized responses with a file reference before
+    the LLM sees them. A busy-morning catch-up (multi-channel activity +
+    DMs + mentions) can exceed the default persist-to-disk threshold, so
+    the tool declares its own ceiling.
+    """
+
+    async def test_catch_up_declares_max_result_size(self):
+        from fastmcp import FastMCP
+
+        from slack_mcp.intent.reads import register_reads
+
+        mcp = FastMCP("test")
+        register_reads(mcp)
+
+        by_name = {t.name: t for t in await mcp.list_tools()}
+        assert "slack_catch_up" in by_name
+        meta = by_name["slack_catch_up"].meta or {}
+        # 500,000 is the docs-stated hard ceiling; anything below it just
+        # means "at least raise it above the default persist threshold."
+        assert meta.get("anthropic/maxResultSizeChars") == 500_000
+
