@@ -203,3 +203,32 @@ class TestChannelActivityReadStateFilter:
         assert "C-MEMBER-READ" not in history_calls
         assert "C-MEMBER-UNREAD" in history_calls
 
+
+class TestSlackCatchUpMaxResultSize:
+    """Issue #31: without the ``anthropic/maxResultSizeChars`` annotation,
+    Claude Code replaces oversized responses with a file reference before
+    the LLM sees them. Any aggregating read tool can produce a payload
+    over the default persist threshold on a busy day (multi-channel
+    activity, dense search hits, N saved items), so every one of them
+    declares its own ceiling.
+    """
+
+    @pytest.mark.parametrize(
+        "tool_name",
+        ["slack_read", "slack_search", "slack_saved", "slack_catch_up"],
+    )
+    async def test_read_tool_declares_max_result_size(self, tool_name):
+        from fastmcp import FastMCP
+
+        from slack_mcp.intent.reads import register_reads
+
+        mcp = FastMCP("test")
+        register_reads(mcp)
+
+        by_name = {t.name: t for t in await mcp.list_tools()}
+        assert tool_name in by_name
+        meta = by_name[tool_name].meta or {}
+        # 500,000 is the docs-stated hard ceiling; declaring anything below
+        # it would still leave busy-day payloads silently truncated.
+        assert meta.get("anthropic/maxResultSizeChars") == 500_000
+

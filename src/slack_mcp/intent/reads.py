@@ -1776,9 +1776,23 @@ def _resolve_section_name(section: dict) -> str:
 def register_reads(mcp: FastMCP) -> None:
     """Register all read-side intent tools."""
 
+    # Claude Code persists MCP responses over a default char threshold to disk
+    # and replaces them with a file reference before the LLM sees them. That
+    # silently under-reports whenever an aggregating read returns a busy-day
+    # payload. Every read tool that composes multiple items (multi-channel
+    # reads, search results, saved items, catch-up) declares the docs-stated
+    # hard ceiling so oversized-but-legitimate responses reach the client
+    # intact. See issue #31 and
+    # https://code.claude.com/docs/en/mcp#raise-the-limit-for-a-specific-tool.
+    MAX_RESULT_SIZE_CHARS = 500_000
+
     @mcp.tool(
         annotations={"readOnlyHint": True, "openWorldHint": True},
-        meta={"anthropic/alwaysLoad": True, "anthropic/searchHint": "read messages from a Slack channel, multiple channels, a thread, or a permalink"},
+        meta={
+            "anthropic/alwaysLoad": True,
+            "anthropic/searchHint": "read messages from a Slack channel, multiple channels, a thread, or a permalink",
+            "anthropic/maxResultSizeChars": MAX_RESULT_SIZE_CHARS,
+        },
     )
     async def slack_read(
         ctx: Context,
@@ -1795,7 +1809,11 @@ def register_reads(mcp: FastMCP) -> None:
 
     @mcp.tool(
         annotations={"readOnlyHint": True, "openWorldHint": True},
-        meta={"anthropic/alwaysLoad": True, "anthropic/searchHint": "search Slack messages and files by query"},
+        meta={
+            "anthropic/alwaysLoad": True,
+            "anthropic/searchHint": "search Slack messages and files by query",
+            "anthropic/maxResultSizeChars": MAX_RESULT_SIZE_CHARS,
+        },
     )
     async def slack_search(
         ctx: Context,
@@ -1807,7 +1825,10 @@ def register_reads(mcp: FastMCP) -> None:
         """Search Slack messages and files by query."""
         return await _slack_search_impl(ctx, query, count, sort, search_type)
 
-    @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})
+    @mcp.tool(
+        annotations={"readOnlyHint": True, "openWorldHint": True},
+        meta={"anthropic/maxResultSizeChars": MAX_RESULT_SIZE_CHARS},
+    )
     async def slack_saved(
         ctx: Context,
         limit: Annotated[int, "Number of saved items to return (1-100)"] = 20,
@@ -1817,7 +1838,11 @@ def register_reads(mcp: FastMCP) -> None:
 
     @mcp.tool(
         annotations={"readOnlyHint": True, "openWorldHint": True},
-        meta={"anthropic/alwaysLoad": True, "anthropic/searchHint": "what did I miss on Slack since X — DMs, mentions, channel activity"},
+        meta={
+            "anthropic/alwaysLoad": True,
+            "anthropic/searchHint": "what did I miss on Slack since X — DMs, mentions, channel activity",
+            "anthropic/maxResultSizeChars": MAX_RESULT_SIZE_CHARS,
+        },
     )
     async def slack_catch_up(
         ctx: Context,
