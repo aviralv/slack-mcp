@@ -1,6 +1,7 @@
 """Dispatcher tests for slack_search."""
 
 import json
+from datetime import datetime
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -33,6 +34,7 @@ class TestSlackSearchImpl:
         assert msg["channel_id"] == "C123"
         assert msg["channel_name"] == "general"
         assert msg["channel_type"] == "channel"
+        assert datetime.fromisoformat(msg["ts_iso"]).utcoffset() is not None
         assert data["files"] == []
 
     async def test_messages_dm_resolves_user_id_to_display_name(self, mock_ctx):

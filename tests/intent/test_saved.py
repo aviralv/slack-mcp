@@ -1,6 +1,7 @@
 """Dispatcher tests for slack_saved."""
 
 import json
+from datetime import datetime
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -40,6 +41,7 @@ class TestSlackSavedImpl:
         assert item["user_name"] == "Alice"
         assert item["text"] == "important note"
         assert item["date_due"] == 1780473600
+        assert datetime.fromisoformat(item["ts_iso"]).utcoffset() is not None
 
     async def test_empty(self, mock_ctx):
         with patch("slack_mcp.intent.reads._slack_call", new_callable=AsyncMock) as mock_call:

@@ -265,6 +265,14 @@ class TestFormatMessagesJson:
         assert result[0]["text"] == "hi"
         assert result[0]["ts"] == "100.0"
 
+    def test_includes_iso_alongside_raw_ts(self):
+        from datetime import datetime
+        msgs = [{"user": "U1", "text": "hi", "ts": "1700000000.000000"}]
+        entry = _format_messages_json(msgs)[0]
+        # raw epoch preserved, self-describing ISO added alongside
+        assert entry["ts"] == "1700000000.000000"
+        assert datetime.fromisoformat(entry["ts_iso"]).utcoffset() is not None
+
     def test_optional_fields_omitted_when_absent(self):
         msgs = [{"user": "U1", "text": "x", "ts": "1.0"}]
         result = _format_messages_json(msgs)

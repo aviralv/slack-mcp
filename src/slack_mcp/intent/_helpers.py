@@ -209,19 +209,36 @@ def _catch_up_search_date(since_unix_ts: str) -> str:
     return (dt - timedelta(days=1)).strftime("%Y-%m-%d")
 
 
-def _format_ts(ts: str) -> str:
-    """Convert a Slack Unix timestamp to local HH:MM."""
+def _iso_ts(ts: str | float | None) -> str:
+    """Convert a Slack Unix timestamp to a local ISO-8601 string with explicit offset.
+
+    Self-describing companion to the raw epoch `ts` in JSON output (e.g.
+    '2026-08-11T14:30:00+02:00'), so consumers never have to guess the
+    convention. Returns '' on unparseable input.
+    """
+    if ts is None:
+        return ""
     try:
-        return datetime.fromtimestamp(float(ts)).strftime("%H:%M")
-    except (ValueError, OSError):
+        return datetime.fromtimestamp(float(ts), tz=timezone.utc).astimezone().isoformat()
+    except (ValueError, OSError, TypeError, OverflowError):
+        return ""
+
+
+def _format_ts(ts: str) -> str:
+    """Convert a Slack Unix timestamp to local HH:MM with an explicit tz label."""
+    try:
+        dt = datetime.fromtimestamp(float(ts), tz=timezone.utc).astimezone()
+        return dt.strftime("%H:%M %Z")
+    except (ValueError, OSError, TypeError, OverflowError):
         return ts
 
 
 def _format_ts_date(ts: float) -> str:
-    """Convert a Unix timestamp to local YYYY-MM-DD HH:MM."""
+    """Convert a Unix timestamp to local YYYY-MM-DD HH:MM with an explicit tz label."""
     try:
-        return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
-    except (ValueError, OSError):
+        dt = datetime.fromtimestamp(ts, tz=timezone.utc).astimezone()
+        return dt.strftime("%Y-%m-%d %H:%M %Z")
+    except (ValueError, OSError, TypeError, OverflowError):
         return str(ts)
 
 
@@ -405,6 +422,7 @@ def _format_messages_json(messages: list[dict], users: dict | None = None) -> li
         user_id = msg.get("user", "unknown")
         entry = {
             "ts": msg.get("ts", ""),
+            "ts_iso": _iso_ts(msg.get("ts", "")),
             "user_id": user_id,
             "user_name": users.get(user_id, user_id) if users else user_id,
             "text": _unescape_slack_text(msg.get("text", "")),

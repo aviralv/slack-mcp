@@ -17,6 +17,9 @@ If a real gap surfaces during distribution, file as a separate issue.
 
 from slack_mcp.intent.reads import _ThreadResolution
 
+import json
+from datetime import datetime
+
 import pytest
 
 
@@ -162,7 +165,7 @@ class TestChannelActivityReadStateFilter:
             MockClient.return_value.__aenter__ = AsyncMock(return_value=client_instance)
             MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
 
-            await _slack_catch_up_impl(
+            result = await _slack_catch_up_impl(
                 mock_ctx,
                 since="2026-06-12T00:00:00Z",
                 until="2026-06-13T00:00:00Z",
@@ -171,6 +174,19 @@ class TestChannelActivityReadStateFilter:
 
         assert "C-MEMBER-READ" in history_calls
         assert "C-MEMBER-UNREAD" in history_calls
+        # channel-activity messages carry a self-describing ISO timestamp
+        payload = json.loads(
+            result.split("[BEGIN UNTRUSTED CONTENT FROM Slack]\n")[1]
+            .split("\n[END UNTRUSTED CONTENT")[0]
+        )
+        activity_msgs = [
+            m for ch in payload["channel_activity"].values() for m in ch["messages"]
+        ]
+        assert activity_msgs, "expected channel activity in this fixture"
+        assert all(
+            datetime.fromisoformat(m["ts_iso"]).utcoffset() is not None
+            for m in activity_msgs
+        )
 
     async def test_until_none_excludes_read_member_channels(self, mock_ctx):
         """Without ``until``, the live-morning read-state filter applies —
@@ -232,3 +248,162 @@ class TestSlackCatchUpMaxResultSize:
         # it would still leave busy-day payloads silently truncated.
         assert meta.get("anthropic/maxResultSizeChars") == 500_000
 
+
+
+class TestSlackCatchUpTimestampIso:
+    """Issue #34: every catch-up JSON section carries a self-describing
+    ``ts_iso`` (local ISO-8601 with offset) alongside the raw epoch ``ts``.
+
+    Covers the inline builders that don't route through
+    ``_format_messages_json``: unanswered DMs, unresolved mentions (both
+    the resolved and the rate-limited branches), and the
+    ``aggregate_threads`` channel-activity shape.
+    """
+
+    @staticmethod
+    def _parse(raw: str) -> dict:
+        return json.loads(
+            raw.split("[BEGIN UNTRUSTED CONTENT FROM Slack]\n")[1]
+            .split("\n[END UNTRUSTED CONTENT")[0]
+        )
+
+    async def test_dm_mention_and_aggregate_activity_carry_ts_iso(self, mock_ctx):
+        from unittest.mock import AsyncMock, patch
+
+        from slack_mcp.intent.reads import _slack_catch_up_impl
+
+        auth = mock_ctx.request_context.lifespan_context["auth"]
+        auth.get_credentials.return_value = ("xoxc", "d")
+
+        TS = "1783000000.000"  # after since=2026-06-12, before now
+
+        async def fake_api(method, **kwargs):
+            if method == "auth.test":
+                return {"user_id": "UME"}
+            if method == "stars.list":
+                return {"items": []}
+            if method == "users.conversations":
+                return {"channels": [
+                    {"id": "D001", "is_im": True, "unread_count": 3},
+                    {"id": "C-MEM", "unread_count": 2, "is_im": False},
+                ]}
+            if method == "search.messages":
+                if kwargs.get("query", "").startswith("to:me"):
+                    return {"messages": {"matches": [
+                        {"channel": {"id": "C-MEM", "name": "team"},
+                         "user": "UAUTHOR", "text": "<@UME> please review",
+                         "ts": TS, "thread_ts": TS},
+                    ]}}
+                return {"messages": {"matches": []}}
+            if method == "conversations.replies":
+                return {"messages": [
+                    {"user": "UAUTHOR", "text": "<@UME> please review", "ts": TS},
+                ]}
+            if method == "conversations.history":
+                if kwargs.get("channel") == "D001":
+                    return {"messages": [
+                        {"user": "UOTHER", "text": "you around?", "ts": TS},
+                    ]}
+                return {"messages": [
+                    {"user": "UAUTHOR", "text": "hello team", "ts": TS},
+                ]}
+            if method == "conversations.info":
+                cid = kwargs.get("channel", "")
+                return {"channel": {"id": cid, "name": cid.lower()}}
+            if method == "users.info":
+                return {"user": {"profile": {"real_name": "Test User"}}}
+            return {}
+
+        with patch("slack_mcp.intent.reads.SlackClient") as MockClient:
+            client_instance = AsyncMock()
+            client_instance.api_call = AsyncMock(side_effect=fake_api)
+            MockClient.return_value.__aenter__ = AsyncMock(return_value=client_instance)
+            MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
+
+            result = await _slack_catch_up_impl(
+                mock_ctx,
+                since="2026-06-12T00:00:00Z",
+                aggregate_threads=True,
+                format="json",
+            )
+
+        payload = self._parse(result)
+
+        assert payload["unanswered_dms"], "fixture should produce an unanswered DM"
+        assert datetime.fromisoformat(
+            payload["unanswered_dms"][0]["ts_iso"]
+        ).utcoffset() is not None
+
+        assert payload["unresolved_mentions"], "fixture should produce an unresolved mention"
+        assert payload["unresolved_mentions"][0]["resolution_status"] == "unresolved"
+        assert datetime.fromisoformat(
+            payload["unresolved_mentions"][0]["ts_iso"]
+        ).utcoffset() is not None
+
+        activity = [
+            m for ch in payload["channel_activity"].values() for m in ch["messages"]
+        ]
+        assert activity, "fixture should produce channel activity"
+        assert all(
+            datetime.fromisoformat(m["ts_iso"]).utcoffset() is not None
+            for m in activity
+        )
+
+    async def test_rate_limited_mention_carries_ts_iso(self, mock_ctx):
+        import httpx
+        from unittest.mock import AsyncMock, patch
+
+        from slack_mcp.intent.reads import _slack_catch_up_impl
+
+        auth = mock_ctx.request_context.lifespan_context["auth"]
+        auth.get_credentials.return_value = ("xoxc", "d")
+
+        TS = "1783000000.000"
+
+        async def fake_api(method, **kwargs):
+            if method == "auth.test":
+                return {"user_id": "UME"}
+            if method == "stars.list":
+                return {"items": []}
+            if method == "users.conversations":
+                return {"channels": [{"id": "C-MEM", "unread_count": 1, "is_im": False}]}
+            if method == "search.messages":
+                if kwargs.get("query", "").startswith("to:me"):
+                    return {"messages": {"matches": [
+                        {"channel": {"id": "C-MEM", "name": "team"},
+                         "user": "UAUTHOR", "text": "<@UME> ping",
+                         "ts": TS, "thread_ts": TS},
+                    ]}}
+                return {"messages": {"matches": []}}
+            if method == "conversations.replies":
+                req = httpx.Request("GET", "https://slack.com/api/conversations.replies")
+                resp = httpx.Response(429, headers={"Retry-After": "30"}, request=req)
+                raise httpx.HTTPStatusError("rate limited", request=req, response=resp)
+            if method == "conversations.history":
+                return {"messages": [{"user": "UAUTHOR", "text": "hi", "ts": TS}]}
+            if method == "conversations.info":
+                cid = kwargs.get("channel", "")
+                return {"channel": {"id": cid, "name": cid.lower()}}
+            if method == "users.info":
+                return {"user": {"profile": {"real_name": "Test User"}}}
+            return {}
+
+        with patch("slack_mcp.intent.reads.SlackClient") as MockClient:
+            client_instance = AsyncMock()
+            client_instance.api_call = AsyncMock(side_effect=fake_api)
+            MockClient.return_value.__aenter__ = AsyncMock(return_value=client_instance)
+            MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
+
+            result = await _slack_catch_up_impl(
+                mock_ctx,
+                since="2026-06-12T00:00:00Z",
+                format="json",
+            )
+
+        payload = self._parse(result)
+        rate_limited = [
+            m for m in payload["unresolved_mentions"]
+            if m["resolution_status"] == "unverified_rate_limited"
+        ]
+        assert rate_limited, "fixture should produce a rate-limited mention"
+        assert datetime.fromisoformat(rate_limited[0]["ts_iso"]).utcoffset() is not None

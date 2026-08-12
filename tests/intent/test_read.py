@@ -1,6 +1,7 @@
 """Dispatcher tests for slack_read."""
 
 import json
+from datetime import datetime
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -37,6 +38,7 @@ class TestSlackReadChannel:
         assert data["channel_id"] == "C001"
         assert len(data["messages"]) == 1
         assert data["messages"][0]["text"] == "hi"
+        assert datetime.fromisoformat(data["messages"][0]["ts_iso"]).utcoffset() is not None
         assert data.get("next_cursor") is None
 
     async def test_passes_oldest_latest_cursor(self, mock_ctx):
@@ -118,6 +120,9 @@ class TestSlackReadChannels:
         data = _parse(result)
         assert data["type"] == "messages_by_channel"
         assert set(data["channels"].keys()) == {"C001", "C002", "C003"}
+        assert datetime.fromisoformat(
+            data["channels"]["C001"]["messages"][0]["ts_iso"]
+        ).utcoffset() is not None
         assert sorted(history_calls) == ["C001", "C002", "C003"]
         # Every entry carries an explicit channel_type — these are regular
         # channels (no is_im / is_mpim flags in the mocked conversations.info).
@@ -210,6 +215,7 @@ class TestSlackReadThread:
         assert data["channel_id"] == "C001"
         assert data["thread_ts"] == "100.0"
         assert len(data["messages"]) == 3
+        assert datetime.fromisoformat(data["messages"][0]["ts_iso"]).utcoffset() is not None
 
 
 class TestSlackReadLink:
@@ -235,6 +241,8 @@ class TestSlackReadLink:
         data = _parse(result)
         assert data["type"] == "linked_message"
         assert data["message"]["text"] == "permalinked msg"
+        assert datetime.fromisoformat(data["message"]["ts_iso"]).utcoffset() is not None
+        assert datetime.fromisoformat(data["ts_iso"]).utcoffset() is not None  # top-level anchor
         assert data["thread"] is None
 
     async def test_threaded_message_returns_thread(self, mock_ctx):

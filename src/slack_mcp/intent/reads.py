@@ -34,6 +34,7 @@ from slack_mcp.intent._helpers import (
     _get_caches,
     _get_cb,
     _get_deps,
+    _iso_ts,
     _parse_time_limit,
     _parse_retry_after,
     _resolve_user_names,
@@ -198,6 +199,7 @@ async def _slack_search_impl(
                 "user": m.get("username", m.get("user", "unknown")),
                 "text": _unescape_slack_text(m.get("text", "")),
                 "ts": m.get("ts", ""),
+                "ts_iso": _iso_ts(m.get("ts", "")),
                 "permalink": m.get("permalink", ""),
             })
 
@@ -237,6 +239,7 @@ async def _slack_saved_impl(
         entry: dict = {
             "channel_id": channel_id,
             "ts": ts,
+            "ts_iso": _iso_ts(ts),
             "state": item.get("state", ""),
             "date_due": item.get("date_due", 0),
             "date_snoozed_until": item.get("date_snoozed_until", 0),
@@ -313,6 +316,7 @@ async def _slack_read_impl(
             "messages": [
                 {
                     "ts": m.get("ts", ""),
+                    "ts_iso": _iso_ts(m.get("ts", "")),
                     "user_id": m.get("user", ""),
                     "user_name": users.get(m.get("user", ""), m.get("user", "")),
                     "text": _unescape_slack_text(m.get("text", "")),
@@ -386,6 +390,7 @@ async def _slack_read_impl(
                 "messages": [
                     {
                         "ts": m.get("ts", ""),
+                        "ts_iso": _iso_ts(m.get("ts", "")),
                         "user_id": m.get("user", ""),
                         "user_name": users.get(m.get("user", ""), m.get("user", "")),
                         "text": _unescape_slack_text(m.get("text", "")),
@@ -421,6 +426,7 @@ async def _slack_read_impl(
             "messages": [
                 {
                     "ts": m.get("ts", ""),
+                    "ts_iso": _iso_ts(m.get("ts", "")),
                     "user_id": m.get("user", ""),
                     "user_name": users.get(m.get("user", ""), m.get("user", "")),
                     "text": _unescape_slack_text(m.get("text", "")),
@@ -477,6 +483,7 @@ async def _slack_read_impl(
                 "type": "linked_message",
                 "channel_id": channel_id,
                 "ts": ts,
+                "ts_iso": _iso_ts(ts),
                 "message": None,
                 "thread": None,
             }, indent=2))
@@ -501,6 +508,7 @@ async def _slack_read_impl(
             uid = m.get("user", "")
             return {
                 "ts": m.get("ts", ""),
+                "ts_iso": _iso_ts(m.get("ts", "")),
                 "user_id": uid,
                 "user_name": users.get(uid, uid),
                 "text": _unescape_slack_text(m.get("text", "")),
@@ -511,6 +519,7 @@ async def _slack_read_impl(
             "type": "linked_message",
             "channel_id": channel_id,
             "ts": ts,
+            "ts_iso": _iso_ts(ts),
             "message": _msg_dict(msg),
             "thread": (
                 [_msg_dict(m) for m in thread_messages]
@@ -1029,6 +1038,7 @@ async def _slack_catch_up_impl(
                     "_last_user_id": last_user,
                     "last_message": last.get("text", "")[:300],
                     "ts": last.get("ts", ""),
+                    "ts_iso": _iso_ts(last.get("ts", "")),
                 }
 
         dm_results = await asyncio.gather(*(_check_dm(cid) for cid in dm_ids))
@@ -1174,6 +1184,7 @@ async def _slack_catch_up_impl(
                         "author": c["author_username"] or c["author_id"],
                         "text": c["text"],
                         "ts": c["ts"],
+                        "ts_iso": _iso_ts(c["ts"]),
                         "thread_ts": c["thread_ts"],
                         "trigger": c["trigger"],
                         "resolution_status": "unverified_rate_limited",
@@ -1228,6 +1239,7 @@ async def _slack_catch_up_impl(
                     "author": c["author_username"] or c["author_id"],
                     "text": c["text"],
                     "ts": c["ts"],
+                    "ts_iso": _iso_ts(c["ts"]),
                     "thread_ts": c["thread_ts"],
                     "trigger": trigger,
                     "resolution_status": "unresolved",
@@ -1364,6 +1376,7 @@ async def _slack_catch_up_impl(
                 for msg in msgs:
                     base = {
                         "ts": msg.get("ts", ""),
+                        "ts_iso": _iso_ts(msg.get("ts", "")),
                         "user_id": msg.get("user", ""),
                         "user_name": users.get(msg.get("user", ""), msg.get("user", "")),
                         "text": _unescape_slack_text(msg.get("text", "")),
