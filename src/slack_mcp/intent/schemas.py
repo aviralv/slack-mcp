@@ -16,6 +16,10 @@ from typing import Annotated, Literal, Union
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+# Shared time-argument format, used by every time-floor/ceiling field below.
+# Full semantics (fixture replay, monotonicity, channel-pool behaviour) live in the README.
+_TIME_FMT = "Unix ts, shorthand (5min/3h/1d/2w/1mo), or ISO 8601; naive = UTC"
+
 
 # ============================================================
 # slack_react (action=add | remove)
@@ -183,7 +187,7 @@ class ReadChannel(BaseModel):
     source: Literal["channel"]
     channel: Annotated[str, Field(min_length=1, description="Channel ID, DM ID, user ID, or channel name")]
     limit: Annotated[int, Field(default=20, ge=1, le=100, description="Max messages")]
-    oldest: Annotated[str | None, Field(default=None, description="Time floor — Unix ts, shorthand (5min/3h/1d/2w/1mo), or ISO 8601 ('2026-06-12' or '2026-06-12T00:00:00Z'). Naive datetimes are interpreted as UTC.")]
+    oldest: Annotated[str | None, Field(default=None, description=f"Time floor — {_TIME_FMT}.")]
     latest: Annotated[str | None, Field(default=None, description="Time ceiling")]
     cursor: Annotated[str | None, Field(default=None, description="Opaque continuation token from previous call")]
 
@@ -195,7 +199,7 @@ class ReadChannels(BaseModel):
 
     source: Literal["channels"]
     channels: Annotated[list[str], Field(min_length=1, description="Channel IDs")]
-    oldest: Annotated[str | None, Field(default=None, description="Time floor — Unix ts, shorthand (5min/3h/1d/2w/1mo), or ISO 8601 ('2026-06-12' or '2026-06-12T00:00:00Z'). Naive datetimes are interpreted as UTC.")]
+    oldest: Annotated[str | None, Field(default=None, description=f"Time floor — {_TIME_FMT}.")]
     limit_per_channel: Annotated[int, Field(default=15, ge=1, le=100)]
     include_threads: Annotated[bool, Field(default=False, description="Inline thread replies")]
 
@@ -290,8 +294,8 @@ class SlackCatchUpPayload(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    since: Annotated[str, Field(min_length=1, description="Time floor — Unix ts, shorthand (5min/3h/1d/2w/1mo), or ISO 8601 ('2026-06-12' or '2026-06-12T00:00:00Z'). Naive datetimes are interpreted as UTC.")]
-    until: Annotated[str | None, Field(default=None, min_length=1, description="Time ceiling (optional, exclusive) on matched message timestamps. Same accepted formats as `since`. Omit for through-now (default). Bounds the matched messages only — engagement/resolution checks (DM last-sender, thread replies) always use current state, so results are monotone in the window (wider `until` ⊇ narrower `until`). Also broadens the channel-activity pool when set (issue #23): every member channel is considered, not just starred+unread, so a historical replay doesn't silently drop channels whose messages have since been read. Required for deterministic replay of historical fixtures (issue #18).")]
+    since: Annotated[str, Field(min_length=1, description=f"Time floor — {_TIME_FMT}.")]
+    until: Annotated[str | None, Field(default=None, min_length=1, description=f"Time ceiling (optional, exclusive) — {_TIME_FMT}. Omit for through-now. When set, broadens the channel-activity pool to all member channels (see README).")]
     limit_per_channel: Annotated[int, Field(default=15, ge=1, le=100, description="Max messages per channel in activity section")]
     max_total: Annotated[int, Field(default=50, ge=1, le=500, description="Cap on total items returned across sections")]
     aggregate_threads: Annotated[bool, Field(default=False, description="If true, thread parents return summary instead of inline replies")]
