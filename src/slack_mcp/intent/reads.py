@@ -1798,10 +1798,8 @@ def register_reads(mcp: FastMCP) -> None:
         ctx: Context,
         payload: Annotated[
             SlackReadPayload,
-            "Read messages. source='channel' takes channel + optional limit/oldest/latest/cursor. "
-            "source='channels' takes channels[] + optional oldest/limit_per_channel/include_threads. "
-            "source='thread' takes channel + thread_ts. "
-            "source='link' takes a Slack permalink URL.",
+            "Read messages. Pick source: 'channel', 'channels', 'thread', or 'link'; "
+            "each variant's fields are self-describing.",
         ],
     ) -> str:
         """Read messages from a single channel, multiple channels, a thread, or a permalink."""
@@ -1817,7 +1815,7 @@ def register_reads(mcp: FastMCP) -> None:
     )
     async def slack_search(
         ctx: Context,
-        query: Annotated[str, "Search query (supports Slack search syntax: from:@user, in:#channel)"],
+        query: Annotated[str, "Search query. Supports Slack operators like in:#channel and from:username — bare username only; from:@Name, from:me and from:<@U…> silently return nothing (Slack operator limitation)."],
         count: Annotated[int, "Number of results to return (1-100)"] = 20,
         sort: Annotated[str, "Sort by: 'timestamp' (newest first) or 'score' (most relevant)"] = "timestamp",
         search_type: Annotated[str, "What to search: 'messages', 'files', or 'both'"] = "messages",
@@ -1848,19 +1846,12 @@ def register_reads(mcp: FastMCP) -> None:
         ctx: Context,
         payload: Annotated[
             SlackCatchUpPayload,
-            "What did I miss since X? Composes DMs, @-mentions (incl. @channel/@here), "
-            "and channel activity. Required: since (1d, 2w, 3h, 1mo, or Unix ts). "
-            "Optional: until (exclusive upper bound, same formats as since — omit for "
-            "through-now), limit_per_channel (1-100), max_total (1-500), "
-            "aggregate_threads, format ('markdown' | 'json').",
+            "What did I miss since X? Composes DMs, @-mentions, and channel activity. "
+            "Required: since. Optional: until, limit_per_channel, max_total, "
+            "aggregate_threads, format — see field descriptions.",
         ],
     ) -> str:
-        """Catch up on Slack since a given time.
-
-        Returns prioritized sections: unanswered DMs, unresolved @-mentions
-        (including @channel and @here), and recent channel activity in starred +
-        unread channels.
-        """
+        """Catch up on Slack since a given time — surfaces unanswered DMs, unresolved mentions (incl. @channel/@here), and recent channel activity."""
         return await _slack_catch_up_impl(
             ctx,
             payload.since,
