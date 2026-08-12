@@ -37,6 +37,7 @@ class TestSlackReadChannel:
         assert data["channel_id"] == "C001"
         assert len(data["messages"]) == 1
         assert data["messages"][0]["text"] == "hi"
+        assert "T" in data["messages"][0]["ts_iso"]  # self-describing ISO, not raw epoch
         assert data.get("next_cursor") is None
 
     async def test_passes_oldest_latest_cursor(self, mock_ctx):
@@ -118,6 +119,7 @@ class TestSlackReadChannels:
         data = _parse(result)
         assert data["type"] == "messages_by_channel"
         assert set(data["channels"].keys()) == {"C001", "C002", "C003"}
+        assert "T" in data["channels"]["C001"]["messages"][0]["ts_iso"]
         assert sorted(history_calls) == ["C001", "C002", "C003"]
         # Every entry carries an explicit channel_type — these are regular
         # channels (no is_im / is_mpim flags in the mocked conversations.info).
@@ -210,6 +212,7 @@ class TestSlackReadThread:
         assert data["channel_id"] == "C001"
         assert data["thread_ts"] == "100.0"
         assert len(data["messages"]) == 3
+        assert "T" in data["messages"][0]["ts_iso"]
 
 
 class TestSlackReadLink:
@@ -235,6 +238,8 @@ class TestSlackReadLink:
         data = _parse(result)
         assert data["type"] == "linked_message"
         assert data["message"]["text"] == "permalinked msg"
+        assert "T" in data["message"]["ts_iso"]
+        assert "T" in data["ts_iso"]  # top-level anchor is self-describing too
         assert data["thread"] is None
 
     async def test_threaded_message_returns_thread(self, mock_ctx):

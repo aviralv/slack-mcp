@@ -5,6 +5,9 @@ that existed before the forwarded-messages PR. Having these tests means
 future changes won't silently regress existing behavior.
 """
 
+import re
+from datetime import datetime
+
 from slack_mcp.intent._helpers import (
     _clamp,
     _format_message,
@@ -12,6 +15,7 @@ from slack_mcp.intent._helpers import (
     _format_messages_json,
     _format_ts,
     _format_ts_date,
+    _iso_ts,
 )
 
 
@@ -35,14 +39,10 @@ class TestClamp:
 
 
 class TestFormatTs:
-    def test_valid_timestamp(self):
+    def test_valid_timestamp_is_labeled(self):
         result = _format_ts("1700000000.000000")
-        # Should be HH:MM format
-        assert ":" in result
-        parts = result.split(":")
-        assert len(parts) == 2
-        assert parts[0].isdigit()
-        assert parts[1].isdigit()
+        # HH:MM followed by a non-empty tz label, e.g. "23:13 CET"
+        assert re.fullmatch(r"\d{2}:\d{2} \S+", result), result
 
     def test_invalid_timestamp_returns_input(self):
         assert _format_ts("not-a-timestamp") == "not-a-timestamp"
@@ -52,18 +52,29 @@ class TestFormatTs:
 
 
 class TestFormatTsDate:
-    def test_valid_timestamp(self):
+    def test_valid_timestamp_is_labeled(self):
         result = _format_ts_date(1700000000.0)
-        # Should be YYYY-MM-DD HH:MM
-        assert "-" in result
-        assert ":" in result
-        assert len(result) == 16  # "2023-11-14 XX:XX"
+        # YYYY-MM-DD HH:MM followed by a non-empty tz label
+        assert re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2} \S+", result), result
 
     def test_returns_string_on_bad_input(self):
         # Use a negative timestamp that triggers ValueError/OSError on some platforms
         result = _format_ts_date(-1e18)
         # Should not crash — returns str(ts)
         assert isinstance(result, str)
+
+
+class TestIsoTs:
+    def test_returns_iso_with_explicit_offset(self):
+        result = _iso_ts("1700000000.000000")
+        # Round-trips as ISO-8601 and carries an explicit UTC offset
+        assert datetime.fromisoformat(result).utcoffset() is not None
+
+    def test_invalid_returns_empty(self):
+        assert _iso_ts("not-a-timestamp") == ""
+
+    def test_empty_returns_empty(self):
+        assert _iso_ts("") == ""
 
 
 class TestFormatMessages:

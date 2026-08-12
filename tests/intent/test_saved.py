@@ -40,6 +40,7 @@ class TestSlackSavedImpl:
         assert item["user_name"] == "Alice"
         assert item["text"] == "important note"
         assert item["date_due"] == 1780473600
+        assert "T" in item["ts_iso"]
 
     async def test_empty(self, mock_ctx):
         with patch("slack_mcp.intent.reads._slack_call", new_callable=AsyncMock) as mock_call:

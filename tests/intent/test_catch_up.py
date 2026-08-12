@@ -17,6 +17,8 @@ If a real gap surfaces during distribution, file as a separate issue.
 
 from slack_mcp.intent.reads import _ThreadResolution
 
+import json
+
 import pytest
 
 
@@ -162,7 +164,7 @@ class TestChannelActivityReadStateFilter:
             MockClient.return_value.__aenter__ = AsyncMock(return_value=client_instance)
             MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
 
-            await _slack_catch_up_impl(
+            result = await _slack_catch_up_impl(
                 mock_ctx,
                 since="2026-06-12T00:00:00Z",
                 until="2026-06-13T00:00:00Z",
@@ -171,6 +173,16 @@ class TestChannelActivityReadStateFilter:
 
         assert "C-MEMBER-READ" in history_calls
         assert "C-MEMBER-UNREAD" in history_calls
+        # channel-activity messages carry a self-describing ISO timestamp
+        payload = json.loads(
+            result.split("[BEGIN UNTRUSTED CONTENT FROM Slack]\n")[1]
+            .split("\n[END UNTRUSTED CONTENT")[0]
+        )
+        activity_msgs = [
+            m for ch in payload["channel_activity"].values() for m in ch["messages"]
+        ]
+        assert activity_msgs, "expected channel activity in this fixture"
+        assert all("T" in m["ts_iso"] for m in activity_msgs)
 
     async def test_until_none_excludes_read_member_channels(self, mock_ctx):
         """Without ``until``, the live-morning read-state filter applies —

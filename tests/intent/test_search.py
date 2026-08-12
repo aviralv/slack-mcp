@@ -33,6 +33,7 @@ class TestSlackSearchImpl:
         assert msg["channel_id"] == "C123"
         assert msg["channel_name"] == "general"
         assert msg["channel_type"] == "channel"
+        assert "T" in msg["ts_iso"]
         assert data["files"] == []
 
     async def test_messages_dm_resolves_user_id_to_display_name(self, mock_ctx):
