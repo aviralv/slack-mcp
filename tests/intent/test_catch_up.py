@@ -18,6 +18,7 @@ If a real gap surfaces during distribution, file as a separate issue.
 from slack_mcp.intent.reads import _ThreadResolution
 
 import json
+from datetime import datetime
 
 import pytest
 
@@ -182,7 +183,10 @@ class TestChannelActivityReadStateFilter:
             m for ch in payload["channel_activity"].values() for m in ch["messages"]
         ]
         assert activity_msgs, "expected channel activity in this fixture"
-        assert all("T" in m["ts_iso"] for m in activity_msgs)
+        assert all(
+            datetime.fromisoformat(m["ts_iso"]).utcoffset() is not None
+            for m in activity_msgs
+        )
 
     async def test_until_none_excludes_read_member_channels(self, mock_ctx):
         """Without ``until``, the live-morning read-state filter applies —
@@ -326,17 +330,24 @@ class TestSlackCatchUpTimestampIso:
         payload = self._parse(result)
 
         assert payload["unanswered_dms"], "fixture should produce an unanswered DM"
-        assert "T" in payload["unanswered_dms"][0]["ts_iso"]
+        assert datetime.fromisoformat(
+            payload["unanswered_dms"][0]["ts_iso"]
+        ).utcoffset() is not None
 
         assert payload["unresolved_mentions"], "fixture should produce an unresolved mention"
         assert payload["unresolved_mentions"][0]["resolution_status"] == "unresolved"
-        assert "T" in payload["unresolved_mentions"][0]["ts_iso"]
+        assert datetime.fromisoformat(
+            payload["unresolved_mentions"][0]["ts_iso"]
+        ).utcoffset() is not None
 
         activity = [
             m for ch in payload["channel_activity"].values() for m in ch["messages"]
         ]
         assert activity, "fixture should produce channel activity"
-        assert all("T" in m["ts_iso"] for m in activity)
+        assert all(
+            datetime.fromisoformat(m["ts_iso"]).utcoffset() is not None
+            for m in activity
+        )
 
     async def test_rate_limited_mention_carries_ts_iso(self, mock_ctx):
         import httpx
@@ -395,4 +406,4 @@ class TestSlackCatchUpTimestampIso:
             if m["resolution_status"] == "unverified_rate_limited"
         ]
         assert rate_limited, "fixture should produce a rate-limited mention"
-        assert "T" in rate_limited[0]["ts_iso"]
+        assert datetime.fromisoformat(rate_limited[0]["ts_iso"]).utcoffset() is not None

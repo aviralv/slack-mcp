@@ -76,6 +76,10 @@ class TestIsoTs:
     def test_empty_returns_empty(self):
         assert _iso_ts("") == ""
 
+    def test_none_returns_empty(self):
+        # msg.get("ts") can be None if the source JSON has "ts": null
+        assert _iso_ts(None) == ""
+
 
 class TestFormatMessages:
     def test_empty_list(self):

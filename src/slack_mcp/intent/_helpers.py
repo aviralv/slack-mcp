@@ -209,16 +209,18 @@ def _catch_up_search_date(since_unix_ts: str) -> str:
     return (dt - timedelta(days=1)).strftime("%Y-%m-%d")
 
 
-def _iso_ts(ts: str | float) -> str:
+def _iso_ts(ts: str | float | None) -> str:
     """Convert a Slack Unix timestamp to a local ISO-8601 string with explicit offset.
 
     Self-describing companion to the raw epoch `ts` in JSON output (e.g.
     '2026-08-11T14:30:00+02:00'), so consumers never have to guess the
     convention. Returns '' on unparseable input.
     """
+    if ts is None:
+        return ""
     try:
         return datetime.fromtimestamp(float(ts), tz=timezone.utc).astimezone().isoformat()
-    except (ValueError, OSError, TypeError):
+    except (ValueError, OSError, TypeError, OverflowError):
         return ""
 
 
@@ -227,7 +229,7 @@ def _format_ts(ts: str) -> str:
     try:
         dt = datetime.fromtimestamp(float(ts), tz=timezone.utc).astimezone()
         return dt.strftime("%H:%M %Z")
-    except (ValueError, OSError):
+    except (ValueError, OSError, TypeError, OverflowError):
         return ts
 
 
@@ -236,7 +238,7 @@ def _format_ts_date(ts: float) -> str:
     try:
         dt = datetime.fromtimestamp(ts, tz=timezone.utc).astimezone()
         return dt.strftime("%Y-%m-%d %H:%M %Z")
-    except (ValueError, OSError):
+    except (ValueError, OSError, TypeError, OverflowError):
         return str(ts)
 
 
