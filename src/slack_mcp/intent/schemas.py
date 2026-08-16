@@ -55,7 +55,7 @@ SlackReactPayload = Annotated[
 
 
 # ============================================================
-# slack_write (action=send | update | mark_read)
+# slack_write (action=send | update | mark_read | delete | pin | unpin)
 # ============================================================
 
 
@@ -94,8 +94,39 @@ class WriteMarkRead(BaseModel):
     ts: Annotated[str, Field(min_length=1, description="Timestamp of the last read message")]
 
 
+class WriteDelete(BaseModel):
+    """Delete a Slack message by channel and timestamp."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["delete"]
+    channel: Annotated[str, Field(min_length=1, description="Channel ID where the message was posted")]
+    ts: Annotated[str, Field(min_length=1, description="Timestamp of the message to delete")]
+    confirm: Annotated[Literal[True], Field(description="Must be true to confirm deletion")]
+
+
+class WritePin(BaseModel):
+    """Pin a Slack message to a channel."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["pin"]
+    channel: Annotated[str, Field(min_length=1, description="Channel ID where the message lives")]
+    ts: Annotated[str, Field(min_length=1, description="Timestamp of the message to pin")]
+
+
+class WriteUnpin(BaseModel):
+    """Unpin a Slack message from a channel."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["unpin"]
+    channel: Annotated[str, Field(min_length=1, description="Channel ID where the message lives")]
+    ts: Annotated[str, Field(min_length=1, description="Timestamp of the message to unpin")]
+
+
 SlackWritePayload = Annotated[
-    Union[WriteSend, WriteUpdate, WriteMarkRead],
+    Union[WriteSend, WriteUpdate, WriteMarkRead, WriteDelete, WritePin, WriteUnpin],
     Field(discriminator="action"),
 ]
 
