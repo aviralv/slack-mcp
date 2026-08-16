@@ -192,6 +192,37 @@ class TestSlackLookupChannel:
         # excludes IMs and MPDMs.
         assert data["channel_type"] == "channel"
 
+    async def test_no_match_returns_null(self, mock_ctx):
+        payload = LookupChannel(type="channel", query="missing")
+
+        async def fake_call(auth, config, method, **kwargs):
+            if method == "search.messages":
+                return {"messages": {"matches": []}}
+            if method == "conversations.list":
+                return {"channels": []}
+            return {}
+
+        with patch("slack_mcp.intent.reads._slack_call", new_callable=AsyncMock, side_effect=fake_call):
+            result = await _slack_lookup_impl(mock_ctx, payload)
+
+        data = _parse(result)
+        assert data["type"] == "channel"
+        assert data["channel_id"] is None
+
+    async def test_api_error_propagates(self, mock_ctx):
+        from fastmcp.exceptions import ToolError
+        from slack_mcp.slack_client import SlackAPIError
+
+        payload = LookupChannel(type="channel", query="engineering")
+
+        async def fake_call(auth, config, method, **kwargs):
+            raise SlackAPIError("missing_scope", method)
+
+        with patch("slack_mcp.intent.reads._slack_call", new_callable=AsyncMock, side_effect=fake_call):
+            with pytest.raises(ToolError) as e:
+                await _slack_lookup_impl(mock_ctx, payload)
+            assert "missing_scope" in str(e.value)
+
 
 class TestSlackLookupUsers:
     async def test_returns_multiple_matches(self, mock_ctx):
