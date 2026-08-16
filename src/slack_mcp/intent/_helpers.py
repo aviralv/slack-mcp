@@ -80,6 +80,28 @@ async def _slack_download(auth: TokenManager, config: SlackConfig, url: str) -> 
         return await client.download(url)
 
 
+async def _slack_upload_external(
+    auth: TokenManager,
+    config: SlackConfig,
+    *,
+    channel: str,
+    path: Path,
+    title: str,
+    initial_comment: str | None = None,
+    thread_ts: str | None = None,
+) -> dict:
+    """Upload a local file to Slack using the external upload flow."""
+    xoxc, d_cookie = auth.get_credentials()
+    async with SlackClient(config.base_url, xoxc, d_cookie) as client:
+        return await client.upload_external(
+            channel=channel,
+            path=path,
+            title=title,
+            initial_comment=initial_comment,
+            thread_ts=thread_ts,
+        )
+
+
 def _clamp(value: int, lo: int = 1, hi: int = 100) -> int:
     """Clamp an integer to [lo, hi]."""
     return max(lo, min(hi, value))

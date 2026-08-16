@@ -132,7 +132,7 @@ SlackWritePayload = Annotated[
 
 
 # ============================================================
-# slack_files (action=list | download | get_by_id)
+# slack_files (action=list | download | get_by_id | upload)
 # ============================================================
 
 
@@ -208,8 +208,27 @@ class FilesGetById(BaseModel):
     file_id: Annotated[str, Field(min_length=1, description="Slack file ID")]
 
 
+class FilesUpload(BaseModel):
+    """Upload a local file to a Slack channel, DM, or thread."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["upload"]
+    channel: Annotated[str, Field(min_length=1, description="Channel ID, DM ID, or user ID")]
+    file_path: Annotated[str, Field(min_length=1, description="Local path to the file to upload")]
+    title: Annotated[str | None, Field(default=None, description="Optional file title; defaults to filename")]
+    initial_comment: Annotated[
+        str | None,
+        Field(default=None, description="Optional message sent alongside the file"),
+    ]
+    thread_ts: Annotated[
+        str | None,
+        Field(default=None, description="If set, upload as a thread reply"),
+    ]
+
+
 SlackFilesPayload = Annotated[
-    Union[FilesList, FilesDownload, FilesGetById],
+    Union[FilesList, FilesDownload, FilesGetById, FilesUpload],
     Field(discriminator="action"),
 ]
 

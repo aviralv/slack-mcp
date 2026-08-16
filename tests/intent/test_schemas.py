@@ -223,6 +223,18 @@ class TestSlackFilesPayload:
         })
         assert result.action == "get_by_id"
 
+    def test_upload_valid(self):
+        result = self.ta.validate_python({
+            "action": "upload",
+            "channel": "C001",
+            "file_path": "/tmp/notes.md",
+            "title": "Notes",
+            "initial_comment": "Uploaded notes",
+            "thread_ts": "1234567890.123",
+        })
+        assert result.action == "upload"
+        assert result.title == "Notes"
+
 
 class TestSlackReadPayload:
     def setup_method(self):

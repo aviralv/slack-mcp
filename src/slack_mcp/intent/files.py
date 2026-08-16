@@ -20,16 +20,19 @@ from slack_mcp.intent._helpers import (
     _get_deps,
     _slack_call,
     _slack_download,
+    _slack_upload_external,
     _wrap_untrusted,
 )
 from slack_mcp.intent.schemas import (
     FilesDownload,
     FilesGetById,
     FilesList,
+    FilesUpload,
     SlackFilesPayload,
 )
 
 _PERMALINK_RE = re.compile(r"archives/([A-Z0-9]+)/p(\d+)")
+_USER_ID_RE = re.compile(r"^[UW][A-Z0-9]{8,}$")
 
 
 def _file_metadata(f: dict) -> dict:
@@ -124,20 +127,53 @@ async def _slack_files_impl(
             "name": filename,
         }, indent=2))
 
+    if isinstance(payload, FilesUpload):
+        path = Path(payload.file_path).expanduser().resolve()
+        if not path.is_file():
+            raise ToolError(f"File does not exist or is not a regular file: {payload.file_path}")
+        title = payload.title or path.name
+        channel = payload.channel
+        if _USER_ID_RE.match(channel):
+            dm = await _slack_call(auth, config, "conversations.open", users=channel)
+            channel = dm.get("channel", {}).get("id")
+            if not channel:
+                raise ToolError(f"Could not open DM for user {payload.channel}")
+        data = await _slack_upload_external(
+            auth,
+            config,
+            channel=channel,
+            path=path,
+            title=title,
+            initial_comment=payload.initial_comment,
+            thread_ts=payload.thread_ts,
+        )
+        files = data.get("files", [])
+        file_id = files[0].get("id") if files else data.get("file", {}).get("id")
+        return _wrap_untrusted(_json.dumps({
+            "type": "file_uploaded",
+            "file_id": file_id,
+            "channel_id": channel,
+            "thread_ts": payload.thread_ts,
+            "title": title,
+            "name": path.name,
+            "size_bytes": path.stat().st_size,
+        }, indent=2))
+
     raise RuntimeError(f"Unknown files variant: {type(payload)!r}")
 
 
 def register_files(mcp: FastMCP) -> None:
     """Register slack_files on the FastMCP instance."""
 
-    @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})
+    @mcp.tool(annotations={"openWorldHint": True})
     async def slack_files(
         ctx: Context,
         payload: Annotated[
             SlackFilesPayload,
-            "List, fetch metadata, or download files. action='list' takes url OR "
-            "(channel+ts). action='get_by_id' and action='download' take file_id.",
+            "List, fetch metadata, download, or upload files. action='list' takes url OR "
+            "(channel+ts). action='get_by_id' and action='download' take file_id. "
+            "action='upload' takes channel + file_path.",
         ],
     ) -> str:
-        """List file attachments, fetch metadata, or download a file by ID."""
+        """List, fetch metadata, download, or upload Slack files."""
         return await _slack_files_impl(ctx, payload)
