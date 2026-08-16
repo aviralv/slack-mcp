@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from slack_mcp.intent.files import _slack_files_impl
-from slack_mcp.intent.schemas import FilesDownload, FilesList
+from slack_mcp.intent.schemas import FilesDownload, FilesList, FilesUpload
 
 
 def _parse(raw: str) -> dict:
@@ -87,3 +87,51 @@ class TestSlackFilesImpl:
         assert data["file_id"] == "F0B705DA3LJ"
         assert "report.pdf" in data["path"]
         assert (tmp_path / "report.pdf").exists()
+
+    async def test_upload_uses_external_upload_helper(self, mock_ctx, tmp_path):
+        upload_path = tmp_path / "notes.md"
+        upload_path.write_text("# Notes\n", encoding="utf-8")
+        payload = FilesUpload(
+            action="upload",
+            channel="C001",
+            file_path=str(upload_path),
+            title="Meeting notes",
+            initial_comment="Here are the notes",
+            thread_ts="1234567890.123",
+        )
+
+        with patch("slack_mcp.intent.files._slack_upload_external", new_callable=AsyncMock) as mock_upload:
+            mock_upload.return_value = {"files": [{"id": "F123"}]}
+            result = await _slack_files_impl(mock_ctx, payload)
+
+        kwargs = mock_upload.call_args.kwargs
+        assert kwargs["channel"] == "C001"
+        assert kwargs["path"] == upload_path.resolve()
+        assert kwargs["title"] == "Meeting notes"
+        assert kwargs["initial_comment"] == "Here are the notes"
+        assert kwargs["thread_ts"] == "1234567890.123"
+        data = _parse(result)
+        assert data["type"] == "file_uploaded"
+        assert data["file_id"] == "F123"
+        assert data["size_bytes"] == len("# Notes\n")
+
+    async def test_upload_resolves_user_id_to_dm(self, mock_ctx, tmp_path):
+        upload_path = tmp_path / "notes.md"
+        upload_path.write_text("# Notes\n", encoding="utf-8")
+        payload = FilesUpload(
+            action="upload",
+            channel="U123456789",
+            file_path=str(upload_path),
+        )
+
+        with patch("slack_mcp.intent.files._slack_call", new_callable=AsyncMock) as mock_call, \
+             patch("slack_mcp.intent.files._slack_upload_external", new_callable=AsyncMock) as mock_upload:
+            mock_call.return_value = {"channel": {"id": "D123"}}
+            mock_upload.return_value = {"files": [{"id": "F123"}]}
+            result = await _slack_files_impl(mock_ctx, payload)
+
+        assert mock_call.call_args[0][2] == "conversations.open"
+        assert mock_call.call_args[1]["users"] == "U123456789"
+        assert mock_upload.call_args.kwargs["channel"] == "D123"
+        data = _parse(result)
+        assert data["channel_id"] == "D123"

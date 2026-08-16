@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json as _json
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -89,3 +91,40 @@ class SlackClient:
             response = await client.get(url)
             response.raise_for_status()
             return response.content
+
+    async def upload_external(
+        self,
+        *,
+        channel: str,
+        path: Path,
+        title: str,
+        initial_comment: str | None = None,
+        thread_ts: str | None = None,
+    ) -> dict:
+        """Upload a local file through Slack's external upload flow."""
+        content = path.read_bytes()
+        upload = await self.api_call(
+            "files.getUploadURLExternal",
+            filename=path.name,
+            length=str(len(content)),
+        )
+        upload_url = upload.get("upload_url")
+        file_id = upload.get("file_id")
+        if not upload_url or not file_id:
+            raise SlackAPIError("missing_upload_url", "files.getUploadURLExternal")
+
+        response = await self._client.post(
+            upload_url,
+            files={"file": (path.name, content)},
+        )
+        response.raise_for_status()
+
+        params: dict[str, Any] = {
+            "files": _json.dumps([{"id": file_id, "title": title}]),
+            "channel_id": channel,
+        }
+        if initial_comment:
+            params["initial_comment"] = initial_comment
+        if thread_ts:
+            params["thread_ts"] = thread_ts
+        return await self.api_call("files.completeUploadExternal", **params)

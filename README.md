@@ -31,7 +31,7 @@ claude mcp add slack-mcp -- slack-mcp
 | `slack_read` | Read messages — `source=channel\|channels\|thread\|link` |
 | `slack_write` | Write messages — `action=send\|update\|mark_read` |
 | `slack_react` | Add or remove a reaction — `action=add\|remove` |
-| `slack_files` | List or download files — `action=list\|download` |
+| `slack_files` | List, download, or upload files — `action=list\|download\|upload` |
 | `slack_lookup` | Resolve user or channel by name — `type=user\|users\|channel\|channels` |
 
 ## How Auth Works
