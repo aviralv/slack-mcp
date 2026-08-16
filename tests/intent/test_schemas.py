@@ -186,6 +186,13 @@ class TestSlackFilesPayload:
         })
         assert result.save_dir == "/tmp"
 
+    def test_get_by_id_valid(self):
+        result = self.ta.validate_python({
+            "action": "get_by_id",
+            "file_id": "F0B705DA3LJ",
+        })
+        assert result.action == "get_by_id"
+
 
 class TestSlackReadPayload:
     def setup_method(self):

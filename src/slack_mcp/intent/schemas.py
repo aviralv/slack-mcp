@@ -101,7 +101,7 @@ SlackWritePayload = Annotated[
 
 
 # ============================================================
-# slack_files (action=list | download)
+# slack_files (action=list | download | get_by_id)
 # ============================================================
 
 
@@ -168,8 +168,17 @@ class FilesDownload(BaseModel):
     ]
 
 
+class FilesGetById(BaseModel):
+    """Fetch Slack file metadata by ID without downloading bytes."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["get_by_id"]
+    file_id: Annotated[str, Field(min_length=1, description="Slack file ID")]
+
+
 SlackFilesPayload = Annotated[
-    Union[FilesList, FilesDownload],
+    Union[FilesList, FilesDownload, FilesGetById],
     Field(discriminator="action"),
 ]
 

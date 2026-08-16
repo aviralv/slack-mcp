@@ -24,11 +24,23 @@ from slack_mcp.intent._helpers import (
 )
 from slack_mcp.intent.schemas import (
     FilesDownload,
+    FilesGetById,
     FilesList,
     SlackFilesPayload,
 )
 
 _PERMALINK_RE = re.compile(r"archives/([A-Z0-9]+)/p(\d+)")
+
+
+def _file_metadata(f: dict) -> dict:
+    return {
+        "id": f.get("id"),
+        "name": f.get("name"),
+        "filetype": f.get("filetype"),
+        "size": f.get("size"),
+        "mimetype": f.get("mimetype"),
+        "uploaded_by": f.get("user"),
+    }
 
 
 async def _slack_files_impl(
@@ -58,21 +70,21 @@ async def _slack_files_impl(
         messages = data.get("messages", [])
         files = messages[0].get("files", []) if messages else []
 
-        file_meta = [
-            {
-                "id": f.get("id"),
-                "name": f.get("name"),
-                "filetype": f.get("filetype"),
-                "size": f.get("size"),
-                "mimetype": f.get("mimetype"),
-            }
-            for f in files
-        ]
+        file_meta = [_file_metadata(f) for f in files]
         return _wrap_untrusted(_json.dumps({
             "type": "file_list",
             "channel_id": channel,
             "ts": msg_ts,
             "files": file_meta,
+        }, indent=2))
+
+    if isinstance(payload, FilesGetById):
+        info = await _slack_call(auth, config, "files.info", file=payload.file_id)
+        file_meta = _file_metadata(info.get("file", {}))
+        return _wrap_untrusted(_json.dumps({
+            "type": "file_metadata",
+            "file_id": payload.file_id,
+            **file_meta,
         }, indent=2))
 
     if isinstance(payload, FilesDownload):
@@ -123,9 +135,9 @@ def register_files(mcp: FastMCP) -> None:
         ctx: Context,
         payload: Annotated[
             SlackFilesPayload,
-            "List or download files. action='list' takes url OR (channel+ts). "
-            "action='download' takes file_id + optional save_dir.",
+            "List, fetch metadata, or download files. action='list' takes url OR "
+            "(channel+ts). action='get_by_id' and action='download' take file_id.",
         ],
     ) -> str:
-        """List file attachments on a message, or download a file by ID."""
+        """List file attachments, fetch metadata, or download a file by ID."""
         return await _slack_files_impl(ctx, payload)
