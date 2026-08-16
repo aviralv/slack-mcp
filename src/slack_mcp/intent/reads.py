@@ -66,6 +66,7 @@ from slack_mcp.slack_client import SlackAPIError, SlackClient
 _USER_ID_RE = re.compile(r"^[UW][A-Z0-9]{8,}$")
 # Mention form copied verbatim from slack_read message bodies.
 _MENTION_RE = re.compile(r"^<@([UW][A-Z0-9]{8,})>$")
+_CHANNEL_ID_RE = re.compile(r"^[CDG][A-Z0-9]+$")
 
 # Issue #26 — slack_sections. Paginate up to MAX_PAGES; Slack max page=1000.
 _SECTIONS_MAX_PAGES = 50
@@ -286,7 +287,29 @@ async def _slack_read_impl(
     _, usr_cache = _get_caches(ctx)
 
     if isinstance(payload, ReadChannel):
-        params: dict = {"channel": payload.channel, "limit": str(payload.limit)}
+        channel = payload.channel
+        if _USER_ID_RE.match(channel):
+            dm = await _slack_call(auth, config, "conversations.open", users=channel)
+            channel = dm.get("channel", {}).get("id")
+            if not channel:
+                raise ToolError(f"Could not open DM for user {payload.channel}")
+        elif not _CHANNEL_ID_RE.match(channel):
+            name_clean = channel.lstrip("#")
+            conv_data = await _slack_call(
+                auth, config, "conversations.list",
+                types="public_channel,private_channel", limit="200",
+            )
+            for ch in conv_data.get("channels", []):
+                if ch.get("name", "").lower() == name_clean.lower():
+                    channel = ch.get("id") or channel
+                    break
+            else:
+                raise ToolError(
+                    f"Could not resolve channel name {payload.channel!r}. "
+                    "Pass a channel ID or a resolvable #channel name."
+                )
+
+        params: dict = {"channel": channel, "limit": str(payload.limit)}
         if payload.oldest:
             parsed = _parse_time_limit(payload.oldest)
             if parsed:
@@ -312,7 +335,7 @@ async def _slack_read_impl(
         next_cursor = data.get("response_metadata", {}).get("next_cursor")
         return _wrap_untrusted(_json.dumps({
             "type": "messages",
-            "channel_id": payload.channel,
+            "channel_id": channel,
             "messages": [
                 {
                     "ts": m.get("ts", ""),
@@ -730,8 +753,15 @@ async def _slack_lookup_impl(
                         "name": ch.get("name", name_clean),
                         "channel_type": "channel",
                     }, indent=2))
-        except Exception:
-            pass
+        except SlackAPIError as e:
+            raise ToolError(
+                f"Could not resolve channel {payload.query!r}: Slack API error on "
+                f"{e.method}: {e.error}"
+            ) from e
+        except Exception as e:
+            raise ToolError(
+                f"Could not resolve channel {payload.query!r}: {e}"
+            ) from e
 
         return _wrap_untrusted(_json.dumps({
             "type": "channel",

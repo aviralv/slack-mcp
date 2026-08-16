@@ -83,6 +83,54 @@ class TestSlackReadChannel:
             with pytest.raises(ValueError, match="different source"):
                 await _slack_read_impl(mock_ctx, payload)
 
+    async def test_channel_name_resolves_before_history(self, mock_ctx):
+        payload = ReadChannel(source="channel", channel="#engineering", limit=5)
+
+        async def fake_call(auth, config, method, **kwargs):
+            if method == "conversations.list":
+                return {"channels": [{"id": "CENG", "name": "engineering"}]}
+            if method == "conversations.history":
+                assert kwargs["channel"] == "CENG"
+                return {"messages": []}
+            return {}
+
+        with patch("slack_mcp.intent.reads._slack_call", new_callable=AsyncMock, side_effect=fake_call):
+            result = await _slack_read_impl(mock_ctx, payload)
+
+        data = _parse(result)
+        assert data["channel_id"] == "CENG"
+
+    async def test_unknown_channel_name_raises_clear_error(self, mock_ctx):
+        from fastmcp.exceptions import ToolError
+
+        payload = ReadChannel(source="channel", channel="#missing", limit=5)
+
+        async def fake_call(auth, config, method, **kwargs):
+            if method == "conversations.list":
+                return {"channels": []}
+            return {}
+
+        with patch("slack_mcp.intent.reads._slack_call", new_callable=AsyncMock, side_effect=fake_call):
+            with pytest.raises(ToolError, match="Could not resolve channel name"):
+                await _slack_read_impl(mock_ctx, payload)
+
+    async def test_user_id_resolves_to_dm_before_history(self, mock_ctx):
+        payload = ReadChannel(source="channel", channel="U123456789", limit=5)
+
+        async def fake_call(auth, config, method, **kwargs):
+            if method == "conversations.open":
+                return {"channel": {"id": "D123"}}
+            if method == "conversations.history":
+                assert kwargs["channel"] == "D123"
+                return {"messages": []}
+            return {}
+
+        with patch("slack_mcp.intent.reads._slack_call", new_callable=AsyncMock, side_effect=fake_call):
+            result = await _slack_read_impl(mock_ctx, payload)
+
+        data = _parse(result)
+        assert data["channel_id"] == "D123"
+
 
 class TestSlackReadChannels:
     async def test_parallel_fetch_per_channel(self, mock_ctx):
