@@ -22,8 +22,11 @@ from slack_mcp.intent.schemas import (
     ReactRemove,
     SlackReactPayload,
     SlackWritePayload,
+    WriteDelete,
     WriteMarkRead,
+    WritePin,
     WriteSend,
+    WriteUnpin,
     WriteUpdate,
 )
 
@@ -99,6 +102,39 @@ async def _slack_write_impl(
             "ts": payload.ts,
         }, indent=2))
 
+    if isinstance(payload, WriteDelete):
+        await _slack_call(
+            auth, config, "chat.delete",
+            channel=payload.channel, ts=payload.ts,
+        )
+        return _wrap_untrusted(_json.dumps({
+            "type": "message_deleted",
+            "channel_id": payload.channel,
+            "ts": payload.ts,
+        }, indent=2))
+
+    if isinstance(payload, WritePin):
+        await _slack_call(
+            auth, config, "pins.add",
+            channel=payload.channel, timestamp=payload.ts,
+        )
+        return _wrap_untrusted(_json.dumps({
+            "type": "message_pinned",
+            "channel_id": payload.channel,
+            "ts": payload.ts,
+        }, indent=2))
+
+    if isinstance(payload, WriteUnpin):
+        await _slack_call(
+            auth, config, "pins.remove",
+            channel=payload.channel, timestamp=payload.ts,
+        )
+        return _wrap_untrusted(_json.dumps({
+            "type": "message_unpinned",
+            "channel_id": payload.channel,
+            "ts": payload.ts,
+        }, indent=2))
+
     raise RuntimeError(f"Unknown write variant: {type(payload)!r}")
 
 
@@ -126,11 +162,12 @@ def register_writes(mcp: FastMCP) -> None:
         ctx: Context,
         payload: Annotated[
             SlackWritePayload,
-            "Send, update, or mark-read on a channel. "
+            "Send, update, mark-read, delete, pin, or unpin on a channel. "
             "action='send' takes channel + text + optional thread_ts. "
             "action='update' takes channel + ts + text. "
-            "action='mark_read' takes channel + ts.",
+            "action='mark_read', 'pin', and 'unpin' take channel + ts. "
+            "action='delete' takes channel + ts + confirm=true.",
         ],
     ) -> str:
-        """Write a Slack message, update one, or mark a channel read."""
+        """Write, update, delete, pin, unpin, or mark read in Slack."""
         return await _slack_write_impl(ctx, payload)

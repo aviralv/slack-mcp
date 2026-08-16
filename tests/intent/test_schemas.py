@@ -113,6 +113,36 @@ class TestSlackWritePayload:
         })
         assert result.action == "mark_read"
 
+    def test_delete_requires_confirm_true(self):
+        with pytest.raises(ValidationError):
+            self.ta.validate_python({
+                "action": "delete",
+                "channel": "C001",
+                "ts": "1234567890.123",
+            })
+
+        result = self.ta.validate_python({
+            "action": "delete",
+            "channel": "C001",
+            "ts": "1234567890.123",
+            "confirm": True,
+        })
+        assert result.action == "delete"
+
+    def test_pin_and_unpin_valid(self):
+        pin = self.ta.validate_python({
+            "action": "pin",
+            "channel": "C001",
+            "ts": "1234567890.123",
+        })
+        unpin = self.ta.validate_python({
+            "action": "unpin",
+            "channel": "C001",
+            "ts": "1234567890.123",
+        })
+        assert pin.action == "pin"
+        assert unpin.action == "unpin"
+
     def test_send_with_ts_rejected(self):
         """Hybrid payload: send shouldn't accept ts."""
         with pytest.raises(ValidationError):
