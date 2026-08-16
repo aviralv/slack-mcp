@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from slack_mcp.intent.files import _slack_files_impl
-from slack_mcp.intent.schemas import FilesDownload, FilesList
+from slack_mcp.intent.schemas import FilesDownload, FilesGetById, FilesList
 
 
 def _parse(raw: str) -> dict:
@@ -87,3 +87,23 @@ class TestSlackFilesImpl:
         assert data["file_id"] == "F0B705DA3LJ"
         assert "report.pdf" in data["path"]
         assert (tmp_path / "report.pdf").exists()
+
+    async def test_get_by_id_returns_metadata(self, mock_ctx):
+        payload = FilesGetById(action="get_by_id", file_id="F0B705DA3LJ")
+
+        with patch("slack_mcp.intent.files._slack_call", new_callable=AsyncMock) as mock_call:
+            mock_call.return_value = {"file": {
+                "id": "F0B705DA3LJ",
+                "name": "report.pdf",
+                "filetype": "pdf",
+                "size": 2048,
+                "mimetype": "application/pdf",
+                "user": "U001",
+            }}
+            result = await _slack_files_impl(mock_ctx, payload)
+
+        assert mock_call.call_args[0][2] == "files.info"
+        data = _parse(result)
+        assert data["type"] == "file_metadata"
+        assert data["file_id"] == "F0B705DA3LJ"
+        assert data["uploaded_by"] == "U001"
