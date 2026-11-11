@@ -43,9 +43,9 @@ class TestThreadResolution:
         assert res.retry_after_s == 30
 
     def test_unverified_error_distinct_from_rate_limited(self):
-        # Non-429 errors keep the existing "drop the candidate" behaviour;
-        # only rate-limited surfaces in unresolved_mentions. Distinguishing
-        # them at the type level lets the loop branch cleanly.
+        # Non-429 errors are a distinct unverified result; the dispatcher
+        # retains known requests rather than treating failed verification
+        # as resolution or an all-clear.
         res = _ThreadResolution("unverified_error", None)
         assert res.status == "unverified_error"
         assert res.messages is None
@@ -120,6 +120,8 @@ class TestChannelActivityReadStateFilter:
         async def fake_api(method, **kwargs):
             if method == "auth.test":
                 return {"user_id": "UME"}
+            if method == "usergroups.list":
+                return {"usergroups": []}
             if method == "stars.list":
                 return {"items": []}  # stars.list dead in practice
             if method == "users.conversations":
@@ -280,6 +282,8 @@ class TestSlackCatchUpTimestampIso:
         async def fake_api(method, **kwargs):
             if method == "auth.test":
                 return {"user_id": "UME"}
+            if method == "usergroups.list":
+                return {"usergroups": []}
             if method == "stars.list":
                 return {"items": []}
             if method == "users.conversations":
@@ -363,6 +367,8 @@ class TestSlackCatchUpTimestampIso:
         async def fake_api(method, **kwargs):
             if method == "auth.test":
                 return {"user_id": "UME"}
+            if method == "usergroups.list":
+                return {"usergroups": []}
             if method == "stars.list":
                 return {"items": []}
             if method == "users.conversations":
