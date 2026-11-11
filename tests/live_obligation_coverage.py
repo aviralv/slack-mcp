@@ -11,6 +11,7 @@ import importlib.metadata
 import json
 from pathlib import Path
 import sys
+import time
 
 from fastmcp import Client
 from fastmcp.client.transports import StdioTransport
@@ -67,6 +68,7 @@ main()
 
 
 async def validate(args):
+    started = time.monotonic()
     dist = importlib.metadata.distribution("slack-mcp")
     origin = json.loads(dist.read_text("direct_url.json"))
     assert origin["url"] == "https://github.com/aviralv/slack-mcp.git"
@@ -178,7 +180,8 @@ async def validate(args):
              "pending_dm_signals": len(dms), "pending_mention_signals": len(mentions),
              "search_pages_actually_read": {q: sorted(p) for q,p in search_pages.items()},
              "source_chronology_matches_tool_results": True, "errors": errors,
-             "obligations_complete": complete, "signals_are_not_automatic_todos": True}
+             "obligations_complete": complete, "signals_are_not_automatic_todos": True,
+             "elapsed_seconds": round(time.monotonic() - started, 2)}
     output.write_text(json.dumps(proof, indent=2) + "\n")
     output.chmod(0o600)
     print(json.dumps(proof, indent=2))

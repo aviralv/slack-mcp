@@ -359,7 +359,7 @@ class SlackCatchUpPayload(BaseModel):
     cursor: Annotated[str | None, Field(default=None, min_length=1, max_length=1000000, description="Opaque next_cursor from a previous catch-up page. Reuse the SAME since/until; continuation pages return activity only.")]
     obligation_cursor: Annotated[str | None, Field(default=None, min_length=1, max_length=16000000, description="Signed next_obligation_cursor for deferred global DMs/mentions. Reuse the same since/until and auth. Follow independently of channel cursor; do not send both.")]
     limit_per_channel: Annotated[int, Field(default=15, ge=1, le=100, description="Max messages per channel sample; truncated histories include a slack_read cursor")]
-    max_total: Annotated[int, Field(default=50, ge=1, le=500, description="Cap on returned DM/mention/active-channel entries; quiet channels do not consume it. Overflow is preserved in next_cursor.")]
+    max_total: Annotated[int, Field(default=50, ge=1, le=500, description="Cap on returned DM/mention/active-channel entries; quiet channels do not consume it. Overflow uses next_cursor for channels and next_obligation_cursor for global requests.")]
     aggregate_threads: Annotated[bool, Field(default=False, description="If true, thread parents return summary instead of inline replies")]
     format: Annotated[str, Field(default="markdown", description="Output format: 'markdown' (default) or 'json'")]
 
