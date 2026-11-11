@@ -120,6 +120,8 @@ class TestChannelActivityReadStateFilter:
         async def fake_api(method, **kwargs):
             if method == "auth.test":
                 return {"user_id": "UME"}
+            if method == "usergroups.list":
+                return {"usergroups": []}
             if method == "stars.list":
                 return {"items": []}  # stars.list dead in practice
             if method == "users.conversations":
@@ -280,6 +282,8 @@ class TestSlackCatchUpTimestampIso:
         async def fake_api(method, **kwargs):
             if method == "auth.test":
                 return {"user_id": "UME"}
+            if method == "usergroups.list":
+                return {"usergroups": []}
             if method == "stars.list":
                 return {"items": []}
             if method == "users.conversations":
@@ -363,6 +367,8 @@ class TestSlackCatchUpTimestampIso:
         async def fake_api(method, **kwargs):
             if method == "auth.test":
                 return {"user_id": "UME"}
+            if method == "usergroups.list":
+                return {"usergroups": []}
             if method == "stars.list":
                 return {"items": []}
             if method == "users.conversations":

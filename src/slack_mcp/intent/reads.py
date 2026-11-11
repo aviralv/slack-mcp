@@ -137,6 +137,22 @@ def _decode_catch_up_cursor(cursor: str, since: float, until: float | None) -> t
         raise ToolError("Invalid catch-up cursor; reuse next_cursor with the same since/until.") from exc
 
 
+def _message_thread_ts(message: dict) -> str:
+    direct = message.get("thread_ts")
+    match = re.search(r"(?:[?&])thread_ts=([\d.]+)", message.get("permalink", "") or "")
+    value = str(direct or (match.group(1) if match else message.get("ts", "")))
+    if not (0 < float(value) < float("inf")):
+        raise ValueError("Invalid message/thread timestamp")
+    return value
+
+
+def _usergroup_refs(text: str) -> set[str]:
+    # Current search responses use <@S...>; older messages use subteam tags.
+    # IDs become user groups only after intersection with verified membership.
+    text = _unescape_slack_text(text)
+    return set(re.findall(r"<@([^>|]+)>", text)) | set(re.findall(r"<!subteam\^([^|>]+)", text))
+
+
 def _encode_obligation_cursor(items: list[dict], since: float, until: float | None,
                               user_id: str, incomplete: bool, key: str) -> str | None:
     if not items:
@@ -168,12 +184,18 @@ def _decode_obligation_cursor(cursor: str, since: float, until: float | None, ke
             cid = item["channel_id"]
             if not isinstance(cid, str) or not cid.startswith(("C", "D", "G")) or len(cid) > 100:
                 raise ValueError("Invalid channel ID")
-            if item["kind"] not in ("dm", "mention"):
+            if item["kind"] not in ("dm", "mention", "participation"):
                 raise ValueError("Invalid obligation kind")
             if item["kind"] == "mention":
-                if item["trigger"] not in ("direct", "channel", "here"):
+                if item["trigger"] not in ("direct", "usergroup", "channel", "here"):
                     raise ValueError("Invalid mention trigger")
-                for field in ("ts", "thread_ts"):
+                if item["trigger"] == "usergroup":
+                    ids = item.get("usergroup_ids")
+                    if (not isinstance(ids, list) or not ids or len(ids) > 1000
+                            or any(not isinstance(gid, str) or len(gid) > 100 for gid in ids)):
+                        raise ValueError("Invalid user-group provenance")
+            if item["kind"] in ("mention", "participation"):
+                for field in (("ts", "thread_ts") if item["kind"] == "mention" else ("last_participation_ts", "thread_ts")):
                     if (not isinstance(item[field], str) or len(item[field]) > 32
                             or not (0 < float(item[field]) < float("inf"))):
                         raise ValueError("Invalid timestamp")
@@ -183,8 +205,11 @@ def _decode_obligation_cursor(cursor: str, since: float, until: float | None, ke
 
 
 def _mention_cursor_item(candidate: dict) -> dict:
-    return {"kind": "mention", **{key: candidate[key] for key in
-            ("channel_id", "ts", "thread_ts", "trigger")}}
+    result = {"kind": "mention", **{key: candidate[key] for key in
+              ("channel_id", "ts", "thread_ts", "trigger")}}
+    if candidate["trigger"] == "usergroup":
+        result["usergroup_ids"] = candidate["usergroup_ids"]
+    return result
 
 
 @dataclass(frozen=True)
@@ -970,6 +995,7 @@ async def _slack_catch_up_impl(
     next_obligation_cursor resumes deferred global work independently, is
     auth/window-bound, and carries earlier incomplete-source state.
     """
+    scan_now = time.time()
     if not since:
         raise ToolError("`since` is required (e.g., '1d', '2w', or a Unix timestamp).")
 
@@ -1075,6 +1101,7 @@ async def _slack_catch_up_impl(
         async def _search(query: str):
             if cursor or obligation_cursor:
                 return {"messages": {"matches": []}, "complete": True, "pages_fetched": 0}
+            search_scope = "participation" if query.startswith("from:") else "mentions"
             matches: list[dict] = []
             seen_pages: set[tuple] = set()
             complete = False
@@ -1105,22 +1132,36 @@ async def _slack_catch_up_impl(
                             complete = True
                             break
                     except Exception as exc:
-                        errors.append({"scope": "mentions", "query": query,
+                        errors.append({"scope": search_scope, "query": query,
                                        "page": page_number, "reason": str(exc)})
                         break
                 else:
-                    errors.append({"scope": "mentions", "query": query,
+                    errors.append({"scope": search_scope, "query": query,
                                    "reason": "search_page_guard_exceeded"})
             return {"messages": {"matches": matches}, "complete": complete,
                     "pages_fetched": pages_fetched}
 
-        auth_data, stars_data, unreads_data, s_direct, s_channel, s_here = await asyncio.gather(
+        async def _groups():
+            if cursor:
+                return {"usergroups": []}
+            async with sem:
+                data = await _slack_call_with_client(client, "usergroups.list", include_users="true")
+                groups = data.get("usergroups")
+                if not isinstance(groups, list) or any(
+                    not isinstance(g.get("users"), list) or not g.get("id")
+                    or not re.fullmatch(r"[A-Za-z0-9_-]+", g.get("handle", "")) for g in groups
+                ):
+                    raise ValueError("User-group membership response is incomplete")
+                return data
+
+        auth_data, stars_data, unreads_data, s_direct, s_channel, s_here, groups_data = await asyncio.gather(
             _safe(_auth_test(), "discovery", {"step": "auth.test"}),
             _safe(_stars(), "discovery", {"step": "stars.list"}),
             _safe(_unreads(), "discovery", {"step": "users.conversations"}),
             _safe(_search(f"to:me after:{search_date}"), "mentions", {"query": "to:me"}),
             _safe(_search(f"@channel after:{search_date}"), "mentions", {"query": "@channel"}),
             _safe(_search(f"@here after:{search_date}"), "mentions", {"query": "@here"}),
+            _safe(_groups(), "discovery", {"step": "usergroups.list"}),
         )
 
         if not auth_data or "user_id" not in auth_data:
@@ -1128,6 +1169,24 @@ async def _slack_catch_up_impl(
         my_user_id = auth_data["user_id"]
         if queued_obligations and queued_obligations["user_id"] != my_user_id:
             raise ToolError("Obligation cursor belongs to a different Slack user; start a fresh scan.")
+        own_groups = {
+            group["id"]: group["handle"] for group in (groups_data or {}).get("usergroups", [])
+            if my_user_id in group["users"] and not group.get("date_delete")
+        }
+        group_membership_complete = groups_data is not None
+        if len(own_groups) > 100:
+            errors.append({"scope": "discovery", "reason": "usergroup_query_guard_exceeded"})
+            group_membership_complete = False
+        queried_groups = list(sorted(own_groups))[:100]
+        own_since = str(scan_now - 48 * 3600)
+        own_query = f"from:{my_user_id} after:{_catch_up_search_date(own_since)}"
+        extra_results = await asyncio.gather(
+            _safe(_search(own_query), "participation", {"query": "own_posts"}),
+            *(_safe(_search(f"@{own_groups[gid]} after:{search_date}"), "mentions",
+                    {"query": "usergroup", "usergroup_id": gid}) for gid in queried_groups),
+        )
+        s_own = extra_results[0]
+        group_search_results = dict(zip(queried_groups, extra_results[1:]))
 
         # Stars / unreads results are used in later tasks; for now just record empties.
         starred_ch_ids: set[str] = set()
@@ -1267,30 +1326,38 @@ async def _slack_catch_up_impl(
                     "ts": last["ts"], "ts_iso": _iso_ts(last["ts"]),
                     "resolution_status": "unanswered", **_read_extras(last),
                 }
-                if until_unix is None:
-                    return entry  # latest current message cannot have a later reply
-                history_cursor = None
-                seen_history_cursors: set[str] = set()
+                checks = []
+                if until_unix is not None:
+                    checks.append(("conversations.history", {"channel": ch_id, "oldest": last["ts"],
+                                                           "limit": "100", "inclusive": "true"}))
+                if last.get("reply_count") or last.get("thread_ts"):
+                    checks.append(("conversations.replies", {"channel": ch_id,
+                                                           "ts": str(last.get("thread_ts") or last["ts"]), "limit": "50"}))
                 try:
-                    for _ in range(100):
-                        params = {"channel": ch_id, "oldest": last["ts"], "limit": "100", "inclusive": "true"}
-                        if history_cursor:
-                            params["cursor"] = history_cursor
-                        current = await _slack_call_with_client(client, "conversations.history", **params)
-                        if not isinstance(current.get("messages"), list):
-                            raise ValueError("DM reply check returned no message list")
-                        dm_resolution_pages += 1
-                        if any(m.get("user") == my_user_id and float(m.get("ts", "0")) > float(last["ts"])
-                               for m in current["messages"]):
-                            return None
-                        next_history_cursor = current.get("response_metadata", {}).get("next_cursor") or None
-                        if not current.get("has_more") and not next_history_cursor:
-                            return entry
-                        if not next_history_cursor or next_history_cursor in seen_history_cursors:
-                            raise ValueError("Missing or non-advancing DM reply cursor")
-                        seen_history_cursors.add(next_history_cursor)
-                        history_cursor = next_history_cursor
-                    raise ValueError("DM reply page guard exceeded")
+                    for method, base_params in checks:
+                        history_cursor = None
+                        seen_history_cursors: set[str] = set()
+                        for _ in range(100):
+                            params = dict(base_params)
+                            if history_cursor:
+                                params["cursor"] = history_cursor
+                            current = await _slack_call_with_client(client, method, **params)
+                            if not isinstance(current.get("messages"), list):
+                                raise ValueError("DM reply check returned no message list")
+                            dm_resolution_pages += 1
+                            if any(m.get("user") == my_user_id and float(m.get("ts", "0")) > float(last["ts"])
+                                   for m in current["messages"]):
+                                return None
+                            next_history_cursor = current.get("response_metadata", {}).get("next_cursor") or None
+                            if not current.get("has_more") and not next_history_cursor:
+                                break
+                            if not next_history_cursor or next_history_cursor in seen_history_cursors:
+                                raise ValueError("Missing or non-advancing DM reply cursor")
+                            seen_history_cursors.add(next_history_cursor)
+                            history_cursor = next_history_cursor
+                        else:
+                            raise ValueError("DM reply page guard exceeded")
+                    return entry
                 except Exception as exc:
                     errors.append({"scope": "dm", "channel_id": ch_id, "reason": str(exc)})
                     entry["resolution_status"] = "unverified_incomplete"
@@ -1313,7 +1380,14 @@ async def _slack_catch_up_impl(
                 text = _unescape_slack_text(m.get("text", "") or "")
                 # to:me also matches plain DM messages. Those belong to the
                 # global DM path, not to explicit mention/thread resolution.
+                refs = _usergroup_refs(text) & set(own_groups)
                 if trigger == "direct" and f"<@{my_user_id}>" not in text:
+                    if not refs:
+                        continue
+                    effective_trigger = "usergroup"
+                else:
+                    effective_trigger = trigger
+                if trigger == "usergroup" and not refs:
                     continue
                 # search.messages returns hits from any channel the
                 # user can read, including public channels they never
@@ -1335,11 +1409,12 @@ async def _slack_catch_up_impl(
                     "channel_id": cid,
                     "channel_name": f"#{ch.get('name')}" if ch.get("name") else cid,
                     "ts": ts,
-                    "thread_ts": m.get("thread_ts") or ts,
+                    "thread_ts": _message_thread_ts(m),
                     "author_id": m.get("user", "") or "",
                     "author_username": m.get("username", "") or "",
                     "text": _unescape_slack_text(m.get("text", "") or ""),
-                    "trigger": trigger,
+                    "trigger": effective_trigger,
+                    **({"usergroup_ids": sorted(refs)} if effective_trigger == "usergroup" else {}),
                 })
             return out
 
@@ -1360,10 +1435,11 @@ async def _slack_catch_up_impl(
                 _candidates_from(s_direct, "direct")
                 + _candidates_from(s_channel, "channel")
                 + _candidates_from(s_here, "here")
+                + [c for result in group_search_results.values() for c in _candidates_from(result, "usergroup")]
             )
 
         # Dedupe by (channel, ts); precedence: direct > channel > here
-        precedence = {"direct": 0, "channel": 1, "here": 2}
+        precedence = {"direct": 0, "usergroup": 1, "channel": 2, "here": 3}
         by_key: dict[tuple[str, str], dict] = {}
         for c in candidates:
             key = (c["channel_id"], c["ts"])
@@ -1378,12 +1454,43 @@ async def _slack_catch_up_impl(
         ]
         deduped = deduped[:MAX_MENTIONS_TO_RESOLVE]
 
+        participation_seeds: dict[tuple[str, str], dict] = {}
+        if queued_obligations:
+            own_posts = [item for item in queued_obligations["items"] if item["kind"] == "participation"]
+        else:
+            own_posts = []
+            for post in (s_own or {}).get("messages", {}).get("matches", []):
+                if post.get("user") != my_user_id:
+                    errors.append({"scope": "participation", "reason": "own_search_author_unverified"})
+                    continue
+                try:
+                    touch = float(post["ts"])
+                    cid = (post.get("channel") or {})["id"]
+                    root = _message_thread_ts(post)
+                    if touch < scan_now - 48 * 3600:
+                        continue
+                    own_posts.append({"kind": "participation", "channel_id": cid,
+                                      "thread_ts": root, "last_participation_ts": post["ts"],
+                                      "channel_name": (post.get("channel") or {}).get("name") or cid})
+                except (KeyError, ValueError, TypeError) as exc:
+                    errors.append({"scope": "participation", "reason": str(exc)})
+        for seed in own_posts:
+            if float(seed["last_participation_ts"]) < scan_now - 48 * 3600:
+                continue
+            key = (seed["channel_id"], seed["thread_ts"])
+            prior = participation_seeds.get(key)
+            if prior is None or float(seed["last_participation_ts"]) > float(prior["last_participation_ts"]):
+                participation_seeds[key] = seed
+        selected_seeds = sorted(participation_seeds.values(), key=lambda s: float(s["last_participation_ts"]), reverse=True)
+        pending_obligations.extend(selected_seeds[MAX_MENTIONS_TO_RESOLVE:])
+        selected_seeds = selected_seeds[:MAX_MENTIONS_TO_RESOLVE]
+
         # Group candidates by (channel, thread_ts) — one replies-call per thread
         thread_groups: dict[tuple[str, str], list[dict]] = {}
         for c in deduped:
             thread_groups.setdefault((c["channel_id"], c["thread_ts"]), []).append(c)
 
-        async def _resolve_thread(ch_id: str, thread_ts: str) -> tuple[tuple[str, str], _ThreadResolution]:
+        async def _resolve_thread(ch_id: str, thread_ts: str, scope: str = "mentions") -> tuple[tuple[str, str], _ThreadResolution]:
             messages: list[dict] = []
             reply_cursor = None
             seen_cursors: set[str] = set()
@@ -1420,7 +1527,7 @@ async def _slack_catch_up_impl(
                             e.response.headers.get("Retry-After")
                         )
                         errors.append({
-                            "scope": "mentions",
+                            "scope": scope,
                             "channel_id": ch_id,
                             "thread_ts": thread_ts,
                             "error_code": "rate_limited",
@@ -1431,7 +1538,7 @@ async def _slack_catch_up_impl(
                             complete=False, pages_fetched=pages_fetched,
                         )
                     errors.append({
-                        "scope": "mentions",
+                        "scope": scope,
                         "channel_id": ch_id,
                         "thread_ts": thread_ts,
                         "error_code": "http_error",
@@ -1440,7 +1547,7 @@ async def _slack_catch_up_impl(
                     return (ch_id, thread_ts), _ThreadResolution("unverified_error", messages or None, complete=False, pages_fetched=pages_fetched)
                 except (httpx.TimeoutException, httpx.ConnectError):
                     errors.append({
-                        "scope": "mentions",
+                        "scope": scope,
                         "channel_id": ch_id,
                         "thread_ts": thread_ts,
                         "error_code": "transient",
@@ -1448,7 +1555,7 @@ async def _slack_catch_up_impl(
                     return (ch_id, thread_ts), _ThreadResolution("unverified_error", messages or None, complete=False, pages_fetched=pages_fetched)
                 except Exception as e:
                     errors.append({
-                        "scope": "mentions",
+                        "scope": scope,
                         "channel_id": ch_id,
                         "thread_ts": thread_ts,
                         "error_code": "exception",
@@ -1461,6 +1568,42 @@ async def _slack_catch_up_impl(
             *(_resolve_thread(cid, tts) for (cid, tts) in thread_groups.keys())
         )
         thread_results_by_key: dict[tuple[str, str], _ThreadResolution] = dict(thread_resolutions)
+        missing_participation = [
+            (seed["channel_id"], seed["thread_ts"]) for seed in selected_seeds
+            if (seed["channel_id"], seed["thread_ts"]) not in thread_results_by_key
+        ]
+        participation_resolutions = await asyncio.gather(*(
+            _resolve_thread(cid, root, "participation") for cid, root in missing_participation
+        ))
+        participation_by_key = dict(participation_resolutions)
+        for seed in selected_seeds:
+            key = (seed["channel_id"], seed["thread_ts"])
+            if key in thread_results_by_key:
+                participation_by_key[key] = thread_results_by_key[key]
+        participated_threads = []
+        for seed in selected_seeds:
+            key = (seed["channel_id"], seed["thread_ts"])
+            res = participation_by_key[key]
+            messages = res.messages or []
+            touch = max([float(seed["last_participation_ts"])] + [
+                float(m["ts"]) for m in messages if m.get("user") == my_user_id and m.get("ts")
+            ])
+            if touch < scan_now - 48 * 3600:
+                continue
+            updates = [m for m in messages if m.get("user") != my_user_id and m.get("ts")
+                       and float(m["ts"]) > touch and since_unix <= float(m["ts"])
+                       and (until_unix is None or float(m["ts"]) < until_unix)]
+            complete = res.status == "ok" and res.complete
+            if not updates and complete:
+                continue
+            participated_threads.append({
+                "channel_id": key[0], "channel_name": seed.get("channel_name", key[0]),
+                "thread_ts": key[1], "last_participation_ts": str(touch),
+                "last_update_ts": max((m["ts"] for m in updates), key=float, default=None),
+                "signal_type": "participated_thread_update",
+                "verification_status": "verified" if complete else "unverified_incomplete",
+                "_updates": updates, "_thread_messages": messages,
+            })
 
         unresolved_mentions = []
         for (ch_id, thread_ts), group in thread_groups.items():
@@ -1469,6 +1612,7 @@ async def _slack_catch_up_impl(
             thread_msgs = res.messages or []
             by_ts = {tm.get("ts", ""): tm for tm in thread_msgs}
             for candidate in group:
+                resolution_complete = res.status == "ok" and res.complete
                 c = dict(candidate)
                 matched = by_ts.get(c["ts"])
                 if matched:
@@ -1476,9 +1620,18 @@ async def _slack_catch_up_impl(
                     c["author_id"] = matched.get("user", "")
                     if c["author_id"] == my_user_id:
                         continue
-                    token = {"direct": f"<@{my_user_id}>", "channel": "<!channel>", "here": "<!here>"}[c["trigger"]]
-                    if token not in c["text"]:
-                        continue
+                    if c["trigger"] == "usergroup":
+                        present = _usergroup_refs(c["text"]) & set(c["usergroup_ids"])
+                        if not present:
+                            continue
+                        if not group_membership_complete or not present & set(own_groups):
+                            resolution_complete = False
+                            errors.append({"scope": "mentions", "channel_id": ch_id,
+                                           "ts": c["ts"], "reason": "usergroup_membership_unverified_or_changed"})
+                    else:
+                        token = {"direct": f"<@{my_user_id}>", "channel": "<!channel>", "here": "<!here>"}[c["trigger"]]
+                        if token not in c["text"]:
+                            continue
                     request_ts = max(float(c["ts"]), float((matched.get("edited") or {}).get("ts", c["ts"])))
                     later_reply = any(
                         tm.get("user") == my_user_id and float(tm.get("ts", "0")) > request_ts
@@ -1501,6 +1654,7 @@ async def _slack_catch_up_impl(
                     "text": c["text"], "ts": c["ts"], "ts_iso": _iso_ts(c["ts"]),
                     "thread_ts": c["thread_ts"], "trigger": c["trigger"],
                     "resolution_status": resolution_status,
+                    **({"usergroup_ids": c["usergroup_ids"]} if c["trigger"] == "usergroup" else {}),
                     **({"retry_after_s": res.retry_after_s} if res.retry_after_s is not None else {}),
                 })
 
@@ -1516,7 +1670,15 @@ async def _slack_catch_up_impl(
         pending_obligations.extend(
             _mention_cursor_item(m) for m in all_unresolved_mentions[len(capped_mentions):]
         )
-        budget_remaining_for_channels = max(0, max_total_clamped - len(unanswered_dms) - len(capped_mentions))
+        all_participated_threads = participated_threads
+        participation_room = max(0, max_total_clamped - len(unanswered_dms) - len(capped_mentions))
+        participated_threads = all_participated_threads[:participation_room]
+        pending_obligations.extend({
+            "kind": "participation", "channel_id": thread["channel_id"],
+            "thread_ts": thread["thread_ts"], "last_participation_ts": thread["last_participation_ts"],
+            "channel_name": thread["channel_name"],
+        } for thread in all_participated_threads[len(participated_threads):])
+        budget_remaining_for_channels = max(0, participation_room - len(participated_threads))
 
         # Rank mention-channels first, then starred, then membership.
         # MAX_CHANNELS_TO_SCAN is a page size; no candidate is discarded.
@@ -1636,6 +1798,12 @@ async def _slack_catch_up_impl(
                 for r in msg.get("reactions", []):
                     all_user_ids.update(r.get("users", []))
 
+        for thread in participated_threads:
+            for msg in thread["_thread_messages"]:
+                if msg.get("user"):
+                    all_user_ids.add(msg["user"])
+                for reaction in msg.get("reactions", []):
+                    all_user_ids.update(reaction.get("users", []))
         users = await _resolve_user_names(auth, config, all_user_ids, client=client, cache=usr_cache)
 
         for d in unanswered_dms:
@@ -1645,6 +1813,11 @@ async def _slack_catch_up_impl(
             uid = m.pop("_author_id", "")
             if uid and uid in users:
                 m["author"] = users[uid]
+
+        for thread in participated_threads:
+            thread["updates"] = _format_messages_json(thread.pop("_updates"), users)
+            thread["thread_messages"] = _format_messages_json(thread.pop("_thread_messages"), users)
+            thread["channel_type"] = dm_types.get(thread["channel_id"], "channel")
 
         # Resolve channel display names (depends on `users` for DM display)
         name_results = await asyncio.gather(*(_channel_name(cid) for cid in channel_activity.keys()))
@@ -1702,12 +1875,14 @@ async def _slack_catch_up_impl(
             info["truncated"] for info in formatted_activity.values()
         )
         next_cursor = _encode_catch_up_cursor(pending_channels, since_unix, until_unix, incomplete)
-        search_complete = all(result and result.get("complete", False) for result in (s_direct, s_channel, s_here))
-        resolutions_complete = all(res.status == "ok" and res.complete for res in thread_results_by_key.values())
+        search_complete = all(result and result.get("complete", False) for result in
+                              (s_direct, s_channel, s_here, s_own, *group_search_results.values()))
+        resolutions_complete = all(res.status == "ok" and res.complete for res in
+                                   (*thread_results_by_key.values(), *participation_by_key.values()))
         obligation_source_complete = (
-            discovery_complete and search_complete and resolutions_complete
+            discovery_complete and group_membership_complete and search_complete and resolutions_complete
             and not previous_obligations_incomplete
-            and not any(e["scope"] in ("discovery", "dm", "mentions") for e in errors)
+            and not any(e["scope"] in ("discovery", "dm", "mentions", "participation") for e in errors)
         )
         next_obligation_cursor = _encode_obligation_cursor(
             pending_obligations, since_unix, until_unix, my_user_id,
@@ -1716,15 +1891,28 @@ async def _slack_catch_up_impl(
         obligations_complete = not cursor and not next_obligation_cursor and obligation_source_complete
         channel_coverage_complete = not obligation_cursor and not next_cursor and not incomplete
         items_returned = (
-            len(unanswered_dms) + len(capped_mentions) + len(channel_activity)
+            len(unanswered_dms) + len(capped_mentions) + len(participated_threads) + len(channel_activity)
         )
 
+    referenced_group_ids = set(own_groups)
+    for mention in capped_mentions:
+        referenced_group_ids.update(_usergroup_refs(mention["text"]))
+    for thread in participated_threads:
+        for message in thread["thread_messages"]:
+            referenced_group_ids.update(_usergroup_refs(message.get("text", "")))
+    group_references = [
+        {"id": group["id"], "handle": group["handle"], "is_member": group["id"] in own_groups}
+        for group in (groups_data or {}).get("usergroups", []) if group["id"] in referenced_group_ids
+    ]
     payload = {
         "since": str(int(since_unix)),
         "scan_timestamp": int(time.time()),
         "my_user_id": my_user_id,
         "unanswered_dms": unanswered_dms,
         "unresolved_mentions": capped_mentions,
+        "participated_threads": participated_threads,
+        "owned_usergroups": [{"id": gid, "handle": handle} for gid, handle in sorted(own_groups.items())],
+        "usergroup_references": group_references,
         "channel_activity": channel_activity,
         "next_cursor": next_cursor,
         "next_obligation_cursor": next_obligation_cursor,
@@ -1742,6 +1930,14 @@ async def _slack_catch_up_impl(
             "dm_resolution_pages": dm_resolution_pages,
             "mention_candidates": len(by_key),
             "mentions_checked": len(deduped),
+            "participation_seeds": len(participation_seeds),
+            "participation_threads_checked": len(selected_seeds),
+            "participation_thread_pages": sum(res.pages_fetched for _, res in participation_resolutions),
+            "usergroup_membership_complete": group_membership_complete,
+            "usergroup_search_pages": {gid: (result or {}).get("pages_fetched", 0) for gid, result in group_search_results.items()},
+            "participation_search_pages": (s_own or {}).get("pages_fetched", 0),
+            "participation_cutoff": str(scan_now - 48 * 3600),
+            "supported_relevance_paths": ["dm", "mpim", "direct", "usergroup", "channel", "here", "participated_threads"],
             "search_pages": {name: (result or {}).get("pages_fetched", 0) for name, result in
                              (("direct", s_direct), ("channel", s_channel), ("here", s_here))},
             "thread_pages": sum(res.pages_fetched for res in thread_results_by_key.values()),
@@ -1783,7 +1979,8 @@ def _format_catch_up_markdown(payload: dict, since_unix: float) -> str:
     if ms:
         for m in ms:
             trigger = m.get("trigger", "direct")
-            tag = "@channel" if trigger == "channel" else ("@here" if trigger == "here" else "direct")
+            tag = ("@user-group" if trigger == "usergroup" else "@channel" if trigger == "channel"
+                   else "@here" if trigger == "here" else "direct")
             # Issue #9: rate-limited candidates appear in this list with
             # resolution_status='unverified_rate_limited'. Mark them so
             # human readers know the mention exists but couldn't be
@@ -1800,6 +1997,13 @@ def _format_catch_up_markdown(payload: dict, since_unix: float) -> str:
         parts.append("_Not checked on this continuation page._" if payload.get("summary", {}).get("continuation_page") else "_No pending requests in the checked results._")
     parts.append("")
 
+    threads = payload.get("participated_threads", [])
+    parts.append(f"### Participated-thread updates ({len(threads)})")
+    for thread in threads:
+        parts.append(f"- {thread['channel_name']} / {thread['thread_ts']} "
+                     f"[{thread['verification_status']}]: {len(thread['updates'])} in-window updates; "
+                     "informational signal, not an automatically assigned task.")
+    parts.append("")
     activity = payload.get("channel_activity", {})
     parts.append(f"### Channel Activity ({len(activity)} channels active)")
     for ch_id, info in activity.items():
@@ -2203,13 +2407,13 @@ def register_reads(mcp: FastMCP) -> None:
         ctx: Context,
         payload: Annotated[
             SlackCatchUpPayload,
-            "What did I miss since X? Composes DMs, @-mentions, and channel activity. "
+            "What did I miss since X? Composes DMs, user/group mentions, participated-thread updates and channel activity. "
             "Required: since. Optional: until, channels, cursor, obligation_cursor, limit_per_channel, max_total, "
             "aggregate_threads, format. Follow next_cursor and next_obligation_cursor independently "
             "until null; use slack_read for truncated channel histories. Empty partial pages are not an all-clear.",
         ],
     ) -> str:
-        """Catch up on Slack since a given time — surfaces unanswered DMs, unresolved mentions (incl. @channel/@here), and recent channel activity."""
+        """Catch up on Slack: DMs, verified user/group mentions, recent participating-thread updates and scoped channel activity."""
         return await _slack_catch_up_impl(
             ctx,
             payload.since,

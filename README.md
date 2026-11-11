@@ -70,17 +70,31 @@ fields or `stars.list`. The latest in-window inbound is checked against current
 Avi replies, including replies after `until` and on later history pages. A DM
 candidate is a conversation awaiting a reply—not an automatically assigned Todo.
 
-Mention searches read all numeric pages; resolution reads all thread pages.
-An old reply/reaction elsewhere in a thread does not acknowledge a fresh
-request. Replies must follow the matched request; reactions must be on it.
-Known requests whose source verification fails remain visibly unverified.
+Mention searches include literal user and verified user-group aliases (both
+`<@S…>` and legacy `<!subteam^…>` forms), plus `@channel` and `@here`.
+`owned_usergroups` / `usergroup_references` identify handles and current
+membership; a reference to another group is not an Avi assignment.
+
+`participated_threads` discovers authored activity over the last **48 hours**,
+resolves reply parents from Slack permalinks when `thread_ts` is absent, and
+returns unmentioned updates after the user's latest participation. A later
+user reply suppresses already-handled updates; a fresh direct/group mention
+still ships even if prior participation is older than 48 hours. Full current
+thread context accompanies each update for caller-side interpretation. These
+are informational signals, not automatically assigned tasks.
+
+Mention, group, own-post and resolution searches paginate. An old
+reply/reaction elsewhere in a thread does not acknowledge a fresh request.
+Replies must follow the matched request; reactions must be on it. Known
+requests whose source verification fails remain visibly unverified.
 
 - Follow `next_obligation_cursor` as `obligation_cursor` with the **same
   window and auth**, independently of `next_cursor`. Never send both cursors.
   Global continuations do not repeat channel activity; channel continuations
   do not repeat global checks. Aggregate both streams before claiming coverage.
-- The 100-candidate resolution limit is a processing page. Output-budget
-  overflow and unprocessed candidates are retained, not dropped.
+- The 100-candidate resolution limit is a processing page for mentions and
+  participating threads. Output-budget overflow and unprocessed candidates
+  are retained, not dropped.
 - Search, thread and DM resolution reads each have a **100-page guard**;
   membership discovery retains its 20-page guard. Missing/repeated cursors,
   schema drift and API errors report incomplete coverage. No all-clear follows

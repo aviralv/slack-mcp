@@ -18,7 +18,7 @@ BASE = 1794340000
 def msg(ts=BASE, text="<@UME> please review", user="UOTHER", channel="CIN", root=None, **extra):
     return {"ts": str(ts), "text": text, "user": user,
             "channel": {"id": channel, "name": "test"},
-            "thread_ts": str(ts if root is None else root), **extra}
+            **({"thread_ts": str(root)} if root is not None else {}), **extra}
 
 
 def parse(raw):
@@ -28,19 +28,24 @@ def parse(raw):
 
 @pytest.fixture
 def scenario(mock_ctx):
-    state = {"members": [{"id": "CIN"}], "search": {}, "threads": {}, "history": {}, "future_history": {}, "calls": [], "user": "UME"}
+    state = {"members": [{"id": "CIN"}], "search": {}, "groups": [], "own_posts": [[]], "threads": {}, "history": {}, "future_history": {}, "calls": [], "user": "UME"}
 
     async def api(method, **kwargs):
         state["calls"].append((method, kwargs))
         if method == "auth.test":
             return {"user_id": state["user"]}
+        if method == "usergroups.list":
+            return {"usergroups": state["groups"]}
         if method == "stars.list":
             return {"items": []}
         if method == "users.conversations":
             return {"channels": state["members"]}
         if method == "search.messages":
-            trigger = "direct" if kwargs["query"].startswith("to:me") else "channel" if kwargs["query"].startswith("@channel") else "here"
-            pages = state["search"].get(trigger, [[]])
+            if kwargs["query"].startswith("from:"):
+                pages = state["own_posts"]
+            else:
+                trigger = "direct" if kwargs["query"].startswith("to:me") else "channel" if kwargs["query"].startswith("@channel") else "here" if kwargs["query"].startswith("@here") else "usergroup"
+                pages = state["search"].get(trigger, [[]])
             index = int(kwargs.get("page", "1")) - 1
             batch = pages[index] if index < len(pages) else []
             if isinstance(batch, Exception):
@@ -51,7 +56,9 @@ def scenario(mock_ctx):
         if method == "conversations.replies":
             pages = state["threads"].get(kwargs["ts"])
             if pages is None:
-                match = next(m for query_pages in state["search"].values() for page in query_pages
+                match = next(m for query_pages in [*state["search"].values(), state["own_posts"],
+                             *[value for value in state["history"].values() if isinstance(value, list)]] for page in
+                             (query_pages if query_pages and isinstance(query_pages[0], (list, Exception)) else [query_pages])
                              if isinstance(page, list) for m in page if m["ts"] == kwargs["ts"])
                 pages = [[match]]
             index = int(kwargs.get("cursor", "reply:0").split(":")[1])
@@ -86,7 +93,8 @@ def scenario(mock_ctx):
         instance.api_call = AsyncMock(side_effect=api)
         client.return_value.__aenter__ = AsyncMock(return_value=instance)
         client.return_value.__aexit__ = AsyncMock(return_value=False)
-        yield state
+        with patch("slack_mcp.intent.reads.time.time", return_value=int(UNTIL) + 1):
+            yield state
 
 
 async def call(ctx, **kwargs):
@@ -343,6 +351,197 @@ async def test_thread_schema_drift_preserves_uncertain_request(scenario, mock_ct
     result = await call(mock_ctx)
     assert result["unresolved_mentions"][0]["resolution_status"] == "unverified_incomplete"
     assert not result["summary"]["obligations_complete"]
+
+
+@pytest.mark.parametrize("tag", ["<@SOWN>", "<!subteam^SOWN|@teamproduct>"])
+async def test_owned_usergroup_alias_is_global(scenario, mock_ctx, tag):
+    scenario["groups"] = [{"id": "SOWN", "handle": "teamproduct", "users": ["UME"]}]
+    scenario["search"]["usergroup"] = [[msg(text=f"{tag} please review")]]
+    result = await call(mock_ctx)
+    assert result["unresolved_mentions"][0]["trigger"] == "usergroup"
+    assert result["unresolved_mentions"][0]["usergroup_ids"] == ["SOWN"]
+    assert result["owned_usergroups"] == [{"id": "SOWN", "handle": "teamproduct"}]
+    assert result["summary"]["obligations_complete"]
+
+
+async def test_other_usergroup_is_not_our_obligation(scenario, mock_ctx):
+    scenario["groups"] = [{"id": "SOTHER", "handle": "otherteam", "users": ["UOTHER"]}]
+    scenario["search"]["direct"] = [[msg(text="<@SOTHER> please review")]]
+    result = await call(mock_ctx)
+    assert not result["unresolved_mentions"]
+
+
+async def test_usergroup_from_inbox_and_handle_search_deduplicates(scenario, mock_ctx):
+    scenario["groups"] = [{"id": "SOWN", "handle": "teamproduct", "users": ["UME"]}]
+    group_msg = msg(text="<@SOWN> please review")
+    scenario["search"]["direct"] = [[group_msg]]
+    scenario["search"]["usergroup"] = [[group_msg]]
+    result = await call(mock_ctx)
+    assert len(result["unresolved_mentions"]) == 1
+
+
+async def test_literal_mention_precedes_usergroup_trigger(scenario, mock_ctx):
+    scenario["groups"] = [{"id": "SOWN", "handle": "teamproduct", "users": ["UME"]}]
+    mixed = msg(text="<@UME> <@SOWN> please review")
+    scenario["search"]["direct"] = [[mixed]]
+    scenario["search"]["usergroup"] = [[mixed]]
+    result = await call(mock_ctx)
+    assert len(result["unresolved_mentions"]) == 1
+    assert result["unresolved_mentions"][0]["trigger"] == "direct"
+
+
+async def test_group_reply_root_comes_from_permalink(scenario, mock_ctx):
+    scenario["groups"] = [{"id": "SOWN", "handle": "teamproduct", "users": ["UME"]}]
+    reply = msg(BASE + 10, text="<@SOWN> please review")
+    reply.pop("thread_ts", None)
+    reply["permalink"] = f"https://test.slack.com/archives/CIN/p0?thread_ts={BASE}"
+    scenario["search"]["usergroup"] = [[reply]]
+    scenario["threads"][str(BASE)] = [[msg(text="Old topic"), reply]]
+    result = await call(mock_ctx)
+    assert result["unresolved_mentions"][0]["thread_ts"] == str(BASE)
+    assert result["summary"]["obligations_complete"]
+
+
+async def test_missing_usergroup_membership_is_not_full_coverage(scenario, mock_ctx):
+    scenario["groups"] = [{"id": "SOWN", "handle": "teamproduct"}]
+    result = await call(mock_ctx)
+    assert not result["summary"]["usergroup_membership_complete"]
+    assert not result["summary"]["obligations_complete"]
+
+
+async def test_usergroup_output_continuation_preserves_provenance(scenario, mock_ctx):
+    scenario["groups"] = [{"id": "SOWN", "handle": "teamproduct", "users": ["UME"]}]
+    scenario["search"]["usergroup"] = [[msg(text="<@SOWN> review"), msg(BASE + 1, text="<@SOWN> review")]]
+    first = await call(mock_ctx, max_total=1)
+    pages = await drain(mock_ctx, first, max_total=1)
+    assert sum(len(p["unresolved_mentions"]) for p in pages) == 2
+    assert pages[-1]["unresolved_mentions"][0]["usergroup_ids"] == ["SOWN"]
+    assert pages[-1]["summary"]["obligations_complete"]
+
+
+async def test_changed_group_membership_keeps_deferred_request_uncertain(scenario, mock_ctx):
+    scenario["groups"] = [{"id": "SOWN", "handle": "teamproduct", "users": ["UME"]}]
+    scenario["search"]["usergroup"] = [[msg(text="<@SOWN> review"), msg(BASE + 1, text="<@SOWN> review")]]
+    first = await call(mock_ctx, max_total=1)
+    scenario["groups"][0]["users"] = []
+    second = await call(mock_ctx, obligation_cursor=first["next_obligation_cursor"], max_total=1)
+    assert second["unresolved_mentions"][0]["resolution_status"] == "unverified_incomplete"
+    assert not second["summary"]["obligations_complete"]
+
+
+async def test_unmentioned_participation_update_outside_watch_scope(scenario, mock_ctx):
+    own = msg(BASE + 1, user="UME", root=BASE, text="My input")
+    update = msg(BASE + 10, root=BASE, text="New information, no mention")
+    scenario["own_posts"] = [[own]]
+    scenario["threads"][str(BASE)] = [[msg(text="Old topic"), own, update]]
+    result = await call(mock_ctx)
+    assert not result["unresolved_mentions"]
+    assert result["participated_threads"][0]["updates"][0]["ts"] == str(BASE + 10)
+    assert result["participated_threads"][0]["verification_status"] == "verified"
+    assert result["summary"]["obligations_complete"]
+
+
+async def test_participation_reply_root_comes_from_permalink(scenario, mock_ctx):
+    own = msg(BASE + 1, user="UME", text="My input")
+    own.pop("thread_ts", None)
+    own["permalink"] = f"https://test.slack.com/archives/CIN/p0?thread_ts={BASE}"
+    scenario["own_posts"] = [[own]]
+    scenario["threads"][str(BASE)] = [[msg(text="Old topic"), own, msg(BASE + 10, text="Update")]]
+    result = await call(mock_ctx)
+    assert result["participated_threads"][0]["thread_ts"] == str(BASE)
+
+
+async def test_stale_participation_decays_after_48h(scenario, mock_ctx):
+    stale = int(UNTIL) + 1 - 48 * 3600 - 1
+    scenario["own_posts"] = [[msg(stale, user="UME", text="Old input")]]
+    result = await call(mock_ctx)
+    assert not result["participated_threads"]
+    assert not any(method == "conversations.replies" for method, _ in scenario["calls"])
+
+
+async def test_fresh_remention_overrides_stale_participation(scenario, mock_ctx):
+    stale = int(UNTIL) + 1 - 48 * 3600 - 1
+    root = msg(stale, user="UME", text="Old input")
+    request = msg(root=stale)
+    scenario["own_posts"] = [[root]]
+    scenario["search"]["direct"] = [[request]]
+    scenario["threads"][str(stale)] = [[root, request]]
+    result = await call(mock_ctx)
+    assert len(result["unresolved_mentions"]) == 1
+    assert not result["participated_threads"]
+
+
+async def test_acknowledged_thread_updates_not_resurfaced(scenario, mock_ctx):
+    own = msg(BASE + 1, user="UME", root=BASE, text="My input")
+    scenario["own_posts"] = [[own]]
+    scenario["threads"][str(BASE)] = [[msg(text="Old topic"), own, msg(BASE + 10, text="Update"),
+                                     msg(BASE + 20, user="UME", text="Acknowledged")]]
+    result = await call(mock_ctx)
+    assert not result["participated_threads"]
+
+
+async def test_participation_output_overflow_is_resumable(scenario, mock_ctx):
+    own_a = msg(BASE + 1, user="UME", root=BASE, text="Input A")
+    own_b = msg(BASE + 101, user="UME", root=BASE + 100, text="Input B")
+    scenario["own_posts"] = [[own_a, own_b]]
+    scenario["threads"][str(BASE)] = [[msg(text="Old topic"), own_a, msg(BASE + 10, text="Update A")]]
+    scenario["threads"][str(BASE + 100)] = [[msg(BASE + 100, text="Old topic"), own_b, msg(BASE + 110, text="Update B")]]
+    first = await call(mock_ctx, max_total=1)
+    pages = await drain(mock_ctx, first, max_total=1)
+    assert sum(len(p["participated_threads"]) for p in pages) == 2
+    assert pages[-1]["summary"]["obligations_complete"]
+
+
+async def test_participation_source_failure_keeps_named_gap(scenario, mock_ctx):
+    own = msg(BASE + 1, user="UME", root=BASE, text="My input")
+    scenario["own_posts"] = [[own]]
+    scenario["threads"][str(BASE)] = [RuntimeError("source unavailable")]
+    result = await call(mock_ctx)
+    assert result["participated_threads"][0]["verification_status"] == "unverified_incomplete"
+    assert not result["summary"]["obligations_complete"]
+    assert result["summary"]["errors"][0]["scope"] == "participation"
+
+
+async def test_participation_references_other_group_without_assigning_it(scenario, mock_ctx):
+    scenario["groups"] = [{"id": "SOTHER", "handle": "otherteam", "users": ["UOTHER"]}]
+    own = msg(BASE + 1, user="UME", root=BASE, text="My input")
+    scenario["own_posts"] = [[own]]
+    scenario["threads"][str(BASE)] = [[msg(text="Old topic"), own, msg(BASE + 10, text="<@SOTHER> handles this")]]
+    result = await call(mock_ctx)
+    assert not result["unresolved_mentions"]
+    assert result["usergroup_references"] == [{"id": "SOTHER", "handle": "otherteam", "is_member": False}]
+
+
+async def test_participation_at_exact_48h_boundary_is_included(scenario, mock_ctx):
+    boundary = int(UNTIL) + 1 - 48 * 3600
+    own = msg(boundary, user="UME", text="Input at boundary")
+    scenario["own_posts"] = [[own]]
+    scenario["threads"][str(boundary)] = [[own, msg(text="Update")]]
+    result = await call(mock_ctx)
+    assert len(result["participated_threads"]) == 1
+
+
+async def test_own_search_and_seed_processing_page_two_are_not_lost(scenario, mock_ctx):
+    latest = [msg(BASE + 1000 + i, user="UME", text="Recent input") for i in range(100)]
+    older = msg(BASE + 1, user="UME", root=BASE, text="Earlier input")
+    scenario["own_posts"] = [latest, [older]]
+    scenario["threads"][str(BASE)] = [[msg(text="Old topic"), older, msg(BASE + 10, text="Update")]]
+    first = await call(mock_ctx)
+    assert first["summary"]["participation_search_pages"] == 2
+    assert first["next_obligation_cursor"]
+    pages = await drain(mock_ctx, first)
+    assert sum(len(p["participated_threads"]) for p in pages) == 1
+    assert pages[-1]["summary"]["obligations_complete"]
+
+
+async def test_dm_thread_reply_resolves_inbound(scenario, mock_ctx):
+    scenario["members"].append({"id": "DOTHER", "is_im": True})
+    inbound = msg(channel="DOTHER", text="Please review", root=BASE, reply_count=1)
+    scenario["history"]["DOTHER"] = [inbound]
+    scenario["threads"][str(BASE)] = [[inbound, msg(BASE + 1, user="UME", text="Done in thread", root=BASE)]]
+    result = await call(mock_ctx)
+    assert not result["unanswered_dms"]
+    assert result["summary"]["obligations_complete"]
 
 
 def test_cursor_types_must_be_followed_independently():

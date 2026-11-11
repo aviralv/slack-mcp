@@ -32,11 +32,15 @@ def api_fixture(mock_ctx):
         calls.append((method, kwargs))
         if method == "auth.test":
             return {"user_id": "UME"}
+        if method == "usergroups.list":
+            return {"usergroups": []}
         if method == "stars.list":
             return {"items": []}
         if method == "users.conversations":
             return {"channels": [{"id": cid, "unread_count": 0} for cid in members]}
         if method == "search.messages":
+            if kwargs["query"].startswith("from:"):
+                return {"messages": {"matches": []}}
             return {"messages": {"matches": mentions if kwargs["query"].startswith("to:me") else []}}
         if method == "conversations.history":
             data = histories.get(kwargs["channel"], {"messages": [], "has_more": False})
