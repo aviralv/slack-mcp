@@ -355,8 +355,10 @@ class SlackCatchUpPayload(BaseModel):
 
     since: Annotated[str, Field(min_length=1, description=f"Time floor — {_TIME_FMT}.")]
     until: Annotated[str | None, Field(default=None, min_length=1, description=f"Time ceiling (optional, exclusive) — {_TIME_FMT}. Omit for through-now. When set, broadens the channel-activity pool to all member channels (see README).")]
-    limit_per_channel: Annotated[int, Field(default=15, ge=1, le=100, description="Max messages per channel in activity section")]
-    max_total: Annotated[int, Field(default=50, ge=1, le=500, description="Cap on total items returned across sections")]
+    channels: Annotated[list[Annotated[str, Field(min_length=1, max_length=100)]] | None, Field(default=None, max_length=4000, description="Optional activity channel IDs, scoped BEFORE paging. Pass curated sidebar channels here; DMs/mentions remain global. Empty list disables activity only.")]
+    cursor: Annotated[str | None, Field(default=None, min_length=1, max_length=1000000, description="Opaque next_cursor from a previous catch-up page. Reuse the SAME since/until; continuation pages return activity only.")]
+    limit_per_channel: Annotated[int, Field(default=15, ge=1, le=100, description="Max messages per channel sample; truncated histories include a slack_read cursor")]
+    max_total: Annotated[int, Field(default=50, ge=1, le=500, description="Cap on returned DM/mention/active-channel entries; quiet channels do not consume it. Overflow is preserved in next_cursor.")]
     aggregate_threads: Annotated[bool, Field(default=False, description="If true, thread parents return summary instead of inline replies")]
     format: Annotated[str, Field(default="markdown", description="Output format: 'markdown' (default) or 'json'")]
 
