@@ -43,9 +43,9 @@ class TestThreadResolution:
         assert res.retry_after_s == 30
 
     def test_unverified_error_distinct_from_rate_limited(self):
-        # Non-429 errors keep the existing "drop the candidate" behaviour;
-        # only rate-limited surfaces in unresolved_mentions. Distinguishing
-        # them at the type level lets the loop branch cleanly.
+        # Non-429 errors are a distinct unverified result; the dispatcher
+        # retains known requests rather than treating failed verification
+        # as resolution or an all-clear.
         res = _ThreadResolution("unverified_error", None)
         assert res.status == "unverified_error"
         assert res.messages is None

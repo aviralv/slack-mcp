@@ -63,6 +63,32 @@ member-channel pool when `until` is supplied (starred/unread otherwise).
 
 `slack_saved` accepts **1–50 items** (default 20), matching the live endpoint.
 
+## Global requests
+
+Global DM/MPIM discovery uses the full membership list, not optional unread
+fields or `stars.list`. The latest in-window inbound is checked against current
+Avi replies, including replies after `until` and on later history pages. A DM
+candidate is a conversation awaiting a reply—not an automatically assigned Todo.
+
+Mention searches read all numeric pages; resolution reads all thread pages.
+An old reply/reaction elsewhere in a thread does not acknowledge a fresh
+request. Replies must follow the matched request; reactions must be on it.
+Known requests whose source verification fails remain visibly unverified.
+
+- Follow `next_obligation_cursor` as `obligation_cursor` with the **same
+  window and auth**, independently of `next_cursor`. Never send both cursors.
+  Global continuations do not repeat channel activity; channel continuations
+  do not repeat global checks. Aggregate both streams before claiming coverage.
+- The 100-candidate resolution limit is a processing page. Output-budget
+  overflow and unprocessed candidates are retained, not dropped.
+- Search, thread and DM resolution reads each have a **100-page guard**;
+  membership discovery retains its 20-page guard. Missing/repeated cursors,
+  schema drift and API errors report incomplete coverage. No all-clear follows
+  a partial/error page, even if the last continuation succeeds.
+- Obligation cursors contain IDs, timestamps and completeness state—not
+  message bodies or credentials. They are signed and bound to the current
+  window/user/auth; after auth rotates, start a fresh scan.
+
 ## How Auth Works
 
 1. `slack-mcp-auth` reads Firefox's unencrypted SQLite storage:
