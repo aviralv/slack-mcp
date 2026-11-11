@@ -34,6 +34,35 @@ claude mcp add slack-mcp -- slack-mcp
 | `slack_files` | List, fetch metadata, download, or upload files — `action=list\|get_by_id\|download\|upload` |
 | `slack_lookup` | Resolve user or channel by name — `type=user\|users\|channel\|channels` |
 
+## Channel coverage
+
+`slack_catch_up` accepts an optional `channels` list for the **activity** pool.
+Pass watched/sidebar channel IDs here so scope is applied before paging; DMs
+and mentions are still checked globally. Omitting it preserves the existing
+member-channel pool when `until` is supplied (starred/unread otherwise).
+
+- Activity reads run in pages of 50 channels. Follow top-level `next_cursor`
+  with the **same absolute `since` / `until`** until it is null. Continuation
+  pages return activity only; retain the first page's DM/mention findings.
+- Explicit archived sidebar targets are metadata-verified: public archives
+  and private archives where you are still a member are read in the same
+  window and listed in `summary.archived_channels`. Unknown/inaccessible
+  targets remain named gaps, never assumed quiet.
+- Quiet channels do not consume `max_total` and are not counted as active.
+  Active output overflow is preserved in the continuation, not dropped.
+- A truncated channel history carries a `slack_read`-compatible `next_cursor`.
+  Read it using `source="channel"`, the same `oldest` / `latest`, and that
+  cursor until exhausted. Retain errors and incomplete state across pages.
+- `summary.channel_coverage_complete` and `summary.obligations_complete` are
+  separate. Empty partial/error results are **not** an all-clear. Completion
+  of the final page cannot erase a failure on an earlier page.
+
+```json
+{"payload": {"since": "1794326400", "until": "1794385379", "channels": ["C06JC8DATN3"], "format": "json"}}
+```
+
+`slack_saved` accepts **1–50 items** (default 20), matching the live endpoint.
+
 ## How Auth Works
 
 1. `slack-mcp-auth` reads Firefox's unencrypted SQLite storage:
