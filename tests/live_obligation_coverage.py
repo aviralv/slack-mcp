@@ -98,7 +98,7 @@ async def validate(args):
         tools = {t.name: t for t in await client.list_tools()}
         assert "obligation_cursor" in json.dumps(tools["slack_catch_up"].inputSchema)
         base = {"since": args.since, "until": args.until, "channels": [],
-                "format": "json", "max_total": 1}
+                "format": "json", "max_total": args.max_total}
         cursor, seen = None, set()
         for _ in range(100):
             payload = dict(base)
@@ -109,7 +109,7 @@ async def validate(args):
             dms.update({m["channel_id"]: m for m in page["unanswered_dms"]})
             mentions.update({(m["channel_id"], m["ts"]): m for m in page["unresolved_mentions"]})
             threads.update({(t["channel_id"], t["thread_ts"]): t for t in page["participated_threads"]})
-            assert summary["items_returned"] <= 1
+            assert summary["items_returned"] <= args.max_total
             assert page["next_cursor"] is None
             pages.append({k: summary[k] for k in ("dms_scanned", "dms_with_activity", "dm_resolution_pages",
                           "mention_candidates", "mentions_checked", "search_pages", "thread_pages",
@@ -118,7 +118,7 @@ async def validate(args):
                           "participation_threads_checked", "participation_thread_pages", "usergroup_membership_complete",
                           "usergroup_search_pages")})
             cursor = page["next_obligation_cursor"]
-            if not cursor: break
+            if summary["errors"] or not cursor: break
             assert cursor not in seen
             seen.add(cursor)
         else:
@@ -131,7 +131,8 @@ async def validate(args):
         proof = {"version": dist.version, "commit": args.expected_commit,
                  "source": origin["url"], "since": args.since, "until": args.until,
                  "global_pages": pages, "errors": errors, "obligations_complete": complete,
-                 "read_only": True, "status": "source_failure_do_not_merge"}
+                 "read_only": True, "status": "source_failure_do_not_merge",
+                 "resume_cursor": cursor, "max_total": args.max_total}
         output.write_text(json.dumps(proof, indent=2) + "\n")
         output.chmod(0o600)
         print(json.dumps(proof, indent=2))
@@ -244,7 +245,7 @@ async def validate(args):
              "search_pages_actually_read": {q: sorted(p) for q,p in search_pages.items()},
              "source_chronology_matches_tool_results": True, "errors": errors,
              "obligations_complete": complete, "signals_are_not_automatic_todos": True,
-             "elapsed_seconds": round(time.monotonic() - started, 2)}
+             "elapsed_seconds": round(time.monotonic() - started, 2), "max_total": args.max_total}
     output.write_text(json.dumps(proof, indent=2) + "\n")
     output.chmod(0o600)
     print(json.dumps(proof, indent=2))
@@ -256,5 +257,6 @@ if __name__ == "__main__":
     parser.add_argument("--expected-commit", required=True)
     parser.add_argument("--since", required=True)
     parser.add_argument("--until", required=True)
+    parser.add_argument("--max-total", type=int, default=50)
     parser.add_argument("--output", required=True)
     asyncio.run(validate(parser.parse_args()))

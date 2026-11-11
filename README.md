@@ -95,6 +95,13 @@ requests whose source verification fails remain visibly unverified.
 - The 100-candidate resolution limit is a processing page for mentions and
   participating threads. Output-budget overflow and unprocessed candidates
   are retained, not dropped.
+- Continuation membership discovery reuses an auth-bound, in-process snapshot
+  for up to **300 seconds** to avoid repeated membership RPCs. Fresh scans
+  always rediscover membership; a restart/expired snapshot falls back to the
+  API. Snapshots retain IDs/type flags, not message bodies or credentials.
+- Rate-limit errors expose `error_code=rate_limited` / `retry_after_s`; retain
+  the partial result/cursor and respect backoff before another attempt.
+  A one-entry stress budget is not the normal 50-entry scan budget.
 - Search, thread and DM resolution reads each have a **100-page guard**;
   membership discovery retains its 20-page guard. Missing/repeated cursors,
   schema drift and API errors report incomplete coverage. No all-clear follows

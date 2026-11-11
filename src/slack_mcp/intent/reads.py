@@ -137,6 +137,12 @@ def _decode_catch_up_cursor(cursor: str, since: float, until: float | None) -> t
         raise ToolError("Invalid catch-up cursor; reuse next_cursor with the same since/until.") from exc
 
 
+def _rate_metadata(exc: Exception) -> dict:
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
+        return {"error_code": "rate_limited", "retry_after_s": _parse_retry_after(exc.response.headers.get("Retry-After"))}
+    return {}
+
+
 def _message_thread_ts(message: dict) -> str:
     direct = message.get("thread_ts")
     match = re.search(r"(?:[?&])thread_ts=([\d.]+)", message.get("permalink", "") or "")
@@ -1056,7 +1062,7 @@ async def _slack_catch_up_impl(
             try:
                 return await coro
             except Exception as e:
-                entry = {"scope": on_error_scope, "reason": str(e)}
+                entry = {"scope": on_error_scope, "reason": str(e), **_rate_metadata(e)}
                 if on_error_extra:
                     entry.update(on_error_extra)
                 errors.append(entry)
@@ -1077,6 +1083,13 @@ async def _slack_catch_up_impl(
             Returns a flat list of channel dicts.
             """
             async with sem:
+                cache_key = hashlib.sha256(obligation_key.encode()).hexdigest()
+                snapshots = ctx.request_context.lifespan_context
+                snapshot = snapshots.get("catch_up_membership_snapshot")
+                if ((remaining_channels is not None or queued_obligations is not None)
+                        and snapshot and snapshot["auth"] == cache_key
+                        and scan_now - snapshot["time"] < 300):
+                    return {**snapshot["data"], "snapshot_reused": True}
                 all_channels: list[dict] = []
                 cursor: str | None = None
                 for _ in range(20):  # 20 pages × 200 = 4000 channel cap
@@ -1096,7 +1109,16 @@ async def _slack_catch_up_impl(
                     cursor = page.get("response_metadata", {}).get("next_cursor") or None
                     if not cursor:
                         break
-                return {"channels": all_channels, "complete": not cursor}
+                result = {"channels": all_channels, "complete": not cursor, "snapshot_reused": False}
+                if result["complete"]:
+                    snapshots["catch_up_membership_snapshot"] = {
+                        "auth": cache_key, "time": scan_now,
+                        "data": {"complete": True, "channels": [
+                            {key: ch[key] for key in ("id", "is_im", "is_mpim", "unread_count") if key in ch}
+                            for ch in all_channels
+                        ]},
+                    }
+                return result
 
         async def _search(query: str):
             if cursor or obligation_cursor:
@@ -1133,7 +1155,7 @@ async def _slack_catch_up_impl(
                             break
                     except Exception as exc:
                         errors.append({"scope": search_scope, "query": query,
-                                       "page": page_number, "reason": str(exc)})
+                                       "page": page_number, "reason": str(exc), **_rate_metadata(exc)})
                         break
                 else:
                     errors.append({"scope": search_scope, "query": query,
@@ -1314,7 +1336,7 @@ async def _slack_catch_up_impl(
                         return None
                     last = max(msgs, key=lambda m: float(m["ts"]))
                 except Exception as exc:
-                    errors.append({"scope": "dm", "channel_id": ch_id, "reason": str(exc)})
+                    errors.append({"scope": "dm", "channel_id": ch_id, "reason": str(exc), **_rate_metadata(exc)})
                     return None
                 dm_active_ids.add(ch_id)
                 last_user = last.get("user", "")
@@ -1359,7 +1381,7 @@ async def _slack_catch_up_impl(
                             raise ValueError("DM reply page guard exceeded")
                     return entry
                 except Exception as exc:
-                    errors.append({"scope": "dm", "channel_id": ch_id, "reason": str(exc)})
+                    errors.append({"scope": "dm", "channel_id": ch_id, "reason": str(exc), **_rate_metadata(exc)})
                     entry["resolution_status"] = "unverified_incomplete"
                     return entry
 
@@ -1944,6 +1966,7 @@ async def _slack_catch_up_impl(
             "deferred_obligations": len(pending_obligations),
             "obligation_continuation_page": bool(obligation_cursor),
             "previous_obligations_incomplete": previous_obligations_incomplete,
+            "membership_snapshot_reused": bool(unreads_data and unreads_data.get("snapshot_reused")),
             "continuation_page": bool(cursor),
             "previous_pages_incomplete": previous_pages_incomplete,
             "items_returned": items_returned,

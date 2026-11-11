@@ -544,6 +544,17 @@ async def test_dm_thread_reply_resolves_inbound(scenario, mock_ctx):
     assert result["summary"]["obligations_complete"]
 
 
+async def test_continuation_reuses_verified_membership_snapshot(scenario, mock_ctx):
+    scenario["search"]["direct"] = [[msg(), msg(BASE + 1)]]
+    first = await call(mock_ctx, max_total=1)
+    before = sum(method == "users.conversations" for method, _ in scenario["calls"])
+    second = await call(mock_ctx, obligation_cursor=first["next_obligation_cursor"], max_total=1)
+    assert second["summary"]["membership_snapshot_reused"]
+    assert sum(method == "users.conversations" for method, _ in scenario["calls"]) == before
+    await call(mock_ctx)
+    assert sum(method == "users.conversations" for method, _ in scenario["calls"]) == before + 1
+
+
 def test_cursor_types_must_be_followed_independently():
     with pytest.raises(ValidationError, match="independently"):
         SlackCatchUpPayload(since=SINCE, cursor="channel-page", obligation_cursor="obligation-page")
