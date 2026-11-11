@@ -44,6 +44,10 @@ member-channel pool when `until` is supplied (starred/unread otherwise).
 - Activity reads run in pages of 50 channels. Follow top-level `next_cursor`
   with the **same absolute `since` / `until`** until it is null. Continuation
   pages return activity only; retain the first page's DM/mention findings.
+- Explicit archived sidebar targets are metadata-verified: public archives
+  and private archives where you are still a member are read in the same
+  window and listed in `summary.archived_channels`. Unknown/inaccessible
+  targets remain named gaps, never assumed quiet.
 - Quiet channels do not consume `max_total` and are not counted as active.
   Active output overflow is preserved in the continuation, not dropped.
 - A truncated channel history carries a `slack_read`-compatible `next_cursor`.

@@ -46,7 +46,12 @@ def api_fixture(mock_ctx):
         if method == "conversations.replies":
             return {"messages": [{"user": "UOTHER", "ts": TS, "text": "<@UME> please review"}]}
         if method == "conversations.info":
-            return {"channel": {"id": kwargs["channel"], "name": kwargs["channel"].lower()}}
+            cid = kwargs["channel"]
+            info = {"id": cid, "name": cid.lower()}
+            if cid in ("CPUBLICARCH", "CMEMBERARCH", "CPRIVATEARCH"):
+                info.update({"is_archived": True, "is_private": cid != "CPUBLICARCH",
+                             "is_member": cid == "CMEMBERARCH"})
+            return {"channel": info}
         if method == "users.info":
             return {"user": {"profile": {"real_name": "Other"}}}
         return {}
@@ -166,6 +171,25 @@ async def test_unverified_membership_is_reported(mock_ctx, api_fixture):
     result = await catch_up(mock_ctx, channels=["CUNKNOWN"])
     assert not result["summary"]["channel_coverage_complete"]
     assert result["summary"]["errors"][0]["reason"] == "not_in_membership"
+
+
+@pytest.mark.parametrize("channel", ["CPUBLICARCH", "CMEMBERARCH"])
+async def test_readable_archived_sidebar_target_is_not_dropped(mock_ctx, api_fixture, channel):
+    _, histories, _, _ = api_fixture
+    histories[channel] = active("archive activity in requested window")
+    result = await catch_up(mock_ctx, channels=[channel])
+    assert result["summary"]["archived_channels"] == [channel]
+    assert list(result["channel_activity"]) == [channel]
+    assert result["summary"]["channel_coverage_complete"]
+    assert result["summary"]["errors"] == []
+
+
+async def test_unjoined_private_archive_is_not_assumed_readable(mock_ctx, api_fixture):
+    _, _, calls, _ = api_fixture
+    result = await catch_up(mock_ctx, channels=["CPRIVATEARCH"])
+    assert result["summary"]["archived_channels"] == []
+    assert not result["summary"]["channel_coverage_complete"]
+    assert not any(method == "conversations.history" for method, _ in calls)
 
 
 async def test_explicit_empty_scope_still_checks_global_mentions(mock_ctx, api_fixture):

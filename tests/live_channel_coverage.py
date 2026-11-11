@@ -56,7 +56,7 @@ async def validate(args):
         base = {"since": args.since, "until": args.until, "channels": scope,
                 "limit_per_channel": 15, "max_total": 50,
                 "aggregate_threads": True, "format": "json"}
-        pages, quiet, activity, errors = [], set(), {}, []
+        pages, quiet, activity, errors, archived = [], set(), {}, [], set()
         cursor, seen_cursors = None, set()
         for _ in range(100):
             payload = dict(base)
@@ -67,6 +67,7 @@ async def validate(args):
             assert summary["channels_with_activity"] == sum(
                 bool(ch["messages"]) for ch in page["channel_activity"].values())
             quiet.update(summary["quiet_channels"])
+            archived.update(summary["archived_channels"])
             activity.update(page["channel_activity"])
             errors.extend(summary["errors"])
             pages.append({"scanned": summary["channels_scanned"],
@@ -108,6 +109,7 @@ async def validate(args):
                 unresolved_histories.append(cid)
         proof.update({"curated_channels": len(scope), "catch_up_pages": pages,
                       "unique_quiet_channels": len(quiet), "active_channels": len(activity),
+                      "verified_archived_sidebar_channels": len(archived),
                       "history_continuation_pages": history_pages,
                       "blocked_channels": sorted(blocked), "errors": errors,
                       "unresolved_histories": unresolved_histories,

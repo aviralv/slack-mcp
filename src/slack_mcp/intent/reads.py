@@ -1064,6 +1064,28 @@ async def _slack_catch_up_impl(
         # is implicit.
         starred_ch_ids = {cid for cid in starred_ch_ids if cid in member_channel_ids}
 
+        # Archived sidebar targets are absent from exclude_archived membership
+        # discovery. Verify their metadata rather than silently dropping them;
+        # public archives and member-private archives remain readable targets.
+        archived_channels: set[str] = set()
+        scope_verification_errors: dict[str, str] = {}
+        requested_ids = remaining_channels if remaining_channels is not None else (channels or [])
+
+        async def _verify_archived_target(cid: str):
+            async with sem:
+                try:
+                    data = await _slack_call_with_client(client, "conversations.info", channel=cid)
+                    info = data.get("channel", {})
+                    if (info.get("id") == cid and info.get("is_archived") is True
+                            and (info.get("is_private") is False or info.get("is_member") is True)):
+                        archived_channels.add(cid)
+                except Exception as exc:
+                    scope_verification_errors[cid] = str(exc)
+
+        await asyncio.gather(*(
+            _verify_archived_target(cid) for cid in sorted(set(requested_ids) - member_channel_ids)
+        ))
+        activity_access_ids = member_channel_ids | archived_channels
         dm_ids: list[str] = [] if cursor else sorted(starred_dm_ids | unread_dm_ids)
         # Issue #23: when `until` is set, the caller is asking about a
         # bounded historical window, not "what's unread right now." The
@@ -1081,7 +1103,7 @@ async def _slack_catch_up_impl(
         # surface starred + unread only, which is the correct filter
         # there (no one wants already-handled channels in a briefing).
         if channels is not None:
-            non_dm_pool = set(channels) & member_channel_ids
+            non_dm_pool = set(channels) & activity_access_ids
         elif until_unix is not None:
             non_dm_pool: set[str] = {
                 cid for cid in member_channel_ids
@@ -1354,13 +1376,15 @@ async def _slack_catch_up_impl(
                 seen_rank.add(cid)
 
         if remaining_channels is not None:
-            ranked_channels = [cid for cid in remaining_channels if cid in member_channel_ids]
+            ranked_channels = [cid for cid in remaining_channels if cid in activity_access_ids]
             for cid in remaining_channels:
-                if cid not in member_channel_ids:
-                    errors.append({"scope": "channel", "channel_id": cid, "reason": "not_in_membership"})
+                if cid not in activity_access_ids:
+                    errors.append({"scope": "channel", "channel_id": cid,
+                                   "reason": scope_verification_errors.get(cid, "not_in_membership")})
         elif channels is not None:
-            for cid in sorted(set(channels) - member_channel_ids):
-                errors.append({"scope": "channel", "channel_id": cid, "reason": "not_in_membership"})
+            for cid in sorted(set(channels) - activity_access_ids):
+                errors.append({"scope": "channel", "channel_id": cid,
+                               "reason": scope_verification_errors.get(cid, "not_in_membership")})
             # Global mentions remain in unresolved_mentions; do not broaden
             # the caller's explicitly curated activity pool.
             ranked_channels = [cid for cid in ranked_channels if cid in non_dm_pool]
@@ -1536,6 +1560,7 @@ async def _slack_catch_up_impl(
             "channels_with_activity": sum(bool(info["messages"]) for info in channel_activity.values()),
             "channel_candidates": len(ranked_channels),
             "quiet_channels": quiet_channels,
+            "archived_channels": sorted(archived_channels),
             "deferred_channels": pending_channels,
             "channel_coverage_complete": channel_coverage_complete,
             "obligations_complete": obligations_complete,
