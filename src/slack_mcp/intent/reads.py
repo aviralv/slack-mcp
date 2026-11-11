@@ -18,6 +18,7 @@ from typing import Annotated, Literal
 import httpx
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
+from pydantic import Field
 
 from slack_mcp.intent._helpers import (
     _NAMED_REACTIONS,
@@ -230,7 +231,7 @@ async def _slack_saved_impl(
 ) -> str:
     """List 'Save for later' items (covers reminders via due dates)."""
     auth, config = _get_deps(ctx)
-    data = await _slack_call(auth, config, "saved.list", limit=str(_clamp(limit)))
+    data = await _slack_call(auth, config, "saved.list", limit=str(_clamp(limit, hi=50)))
     items = data.get("saved_items", [])
 
     out: list[dict] = []
@@ -1872,7 +1873,7 @@ def register_reads(mcp: FastMCP) -> None:
     )
     async def slack_saved(
         ctx: Context,
-        limit: Annotated[int, "Number of saved items to return (1-100)"] = 20,
+        limit: Annotated[int, Field(ge=1, le=50), "Number of saved items to return (1-50)"] = 20,
     ) -> str:
         """List your 'Save for later' items in Slack (covers reminders via due dates)."""
         return await _slack_saved_impl(ctx, limit)

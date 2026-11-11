@@ -12,7 +12,7 @@ Slack MCP server for Claude Code. 8 intent-shaped tools for searching, reading, 
 
 ```bash
 # Install
-uv tool install git+https://github.tools.sap/I578221/slack-mcp.git
+uv tool install git+https://github.com/aviralv/slack-mcp.git
 
 # Extract tokens from Firefox (one-time, or when tokens expire)
 slack-mcp-auth
