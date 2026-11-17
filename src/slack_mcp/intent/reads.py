@@ -973,6 +973,7 @@ async def _slack_catch_up_impl(
     channels: list[str] | None = None,
     cursor: str | None = None,
     obligation_cursor: str | None = None,
+    include_recent_dms: bool = False,
 ) -> str:
     """Catch up on Slack since a given time (FastMCP-independent body).
 
@@ -1000,6 +1001,10 @@ async def _slack_catch_up_impl(
     100 mention candidates is a processing page, never a silent ceiling.
     next_obligation_cursor resumes deferred global work independently, is
     auth/window-bound, and carries earlier incomplete-source state.
+    ``include_recent_dms`` adds all active IM/MPIM conversations to the paged
+    activity pool regardless of sidebar scope, latest sender or resolution.
+    They return separately as dm_activity; channels remain scoped as before.
+    Reuse this setting on every continuation and drain history cursors too.
     """
     scan_now = time.time()
     if not since:
@@ -1387,6 +1392,11 @@ async def _slack_catch_up_impl(
 
         dm_results = await asyncio.gather(*(_check_dm(cid) for cid in dm_ids))
         unanswered_dms = [d for d in dm_results if d]
+        if include_recent_dms:
+            # Reuse global discovery, but retain context even when already
+            # answered or outbound-last. Normal channels are not opted in.
+            non_dm_pool |= dm_active_ids
+            non_dm_ids = sorted(non_dm_pool)
 
         # Phase 2: collect mention candidates from the 3 search results
         def _candidates_from(search_result: dict | None, trigger: str) -> list[dict]:
@@ -1781,17 +1791,17 @@ async def _slack_catch_up_impl(
                 try:
                     info = await _slack_call_with_client(client, "conversations.info", channel=ch_id)
                     ch_info = info.get("channel", {})
-                    if ch_info.get("is_im"):
+                    if ch_info.get("is_im") or dm_types.get(ch_id) == "im":
                         other = ch_info.get("user", "")
                         if other and other in users:
                             return ch_id, f"DM with {users[other]}", "im"
                         return ch_id, f"DM ({ch_id})", "im"
                     name = ch_info.get("name") or ch_id
-                    if ch_info.get("is_mpim"):
+                    if ch_info.get("is_mpim") or dm_types.get(ch_id) == "mpim":
                         return ch_id, name, "mpim"
                     return ch_id, f"#{name}", "channel"
                 except Exception:
-                    return ch_id, ch_id, "channel"
+                    return ch_id, ch_id, dm_types.get(ch_id, "channel")
 
         ch_results = await asyncio.gather(*(_fetch_channel(cid) for cid in scan_channels))
         channel_activity = {}
@@ -1895,7 +1905,7 @@ async def _slack_catch_up_impl(
         discovery_complete = bool(unreads_data and unreads_data.get("complete"))
         incomplete = previous_pages_incomplete or not discovery_complete or bool(channel_errors) or any(
             info["truncated"] for info in formatted_activity.values()
-        )
+        ) or (include_recent_dms and any(e["scope"] == "dm" for e in errors))
         next_cursor = _encode_catch_up_cursor(pending_channels, since_unix, until_unix, incomplete)
         search_complete = all(result and result.get("complete", False) for result in
                               (s_direct, s_channel, s_here, s_own, *group_search_results.values()))
@@ -1926,6 +1936,12 @@ async def _slack_catch_up_impl(
         {"id": group["id"], "handle": group["handle"], "is_member": group["id"] in own_groups}
         for group in (groups_data or {}).get("usergroups", []) if group["id"] in referenced_group_ids
     ]
+    dm_activity = {}
+    if include_recent_dms:
+        dm_activity = {cid: info for cid, info in channel_activity.items()
+                       if info["channel_type"] in ("im", "mpim")}
+        channel_activity = {cid: info for cid, info in channel_activity.items()
+                            if info["channel_type"] not in ("im", "mpim")}
     payload = {
         "since": str(int(since_unix)),
         "scan_timestamp": int(time.time()),
@@ -1936,6 +1952,7 @@ async def _slack_catch_up_impl(
         "owned_usergroups": [{"id": gid, "handle": handle} for gid, handle in sorted(own_groups.items())],
         "usergroup_references": group_references,
         "channel_activity": channel_activity,
+        "dm_activity": dm_activity,
         "next_cursor": next_cursor,
         "next_obligation_cursor": next_obligation_cursor,
         "summary": {
@@ -1949,6 +1966,9 @@ async def _slack_catch_up_impl(
             "obligations_complete": obligations_complete,
             "dms_scanned": len(dm_ids),
             "dms_with_activity": len(dm_active_ids),
+            "include_recent_dms": include_recent_dms,
+            "dm_activity_returned": len(dm_activity),
+            "dm_activity_coverage_complete": include_recent_dms and channel_coverage_complete,
             "dm_resolution_pages": dm_resolution_pages,
             "mention_candidates": len(by_key),
             "mentions_checked": len(deduped),
@@ -2027,6 +2047,17 @@ def _format_catch_up_markdown(payload: dict, since_unix: float) -> str:
                      f"[{thread['verification_status']}]: {len(thread['updates'])} in-window updates; "
                      "informational signal, not an automatically assigned task.")
     parts.append("")
+    if payload.get("summary", {}).get("include_recent_dms"):
+        dm_activity = payload.get("dm_activity", {})
+        parts.append(f"### Recent DM Activity ({len(dm_activity)} conversations)")
+        parts.append("_In-window context, including handled exchanges; not automatically assigned work._")
+        for ch_id, info in dm_activity.items():
+            flag = " [truncated]" if info.get("truncated") else ""
+            parts.append(f"#### {info.get('name', ch_id)} [{info['channel_type']}]{flag}")
+            for msg in info.get("messages", []):
+                user = msg.get("user_name") or msg.get("user_id") or "unknown"
+                parts.append(f"- **{user}**: {msg.get('text', '')[:300]}")
+        parts.append("")
     activity = payload.get("channel_activity", {})
     parts.append(f"### Channel Activity ({len(activity)} channels active)")
     for ch_id, info in activity.items():
@@ -2431,12 +2462,12 @@ def register_reads(mcp: FastMCP) -> None:
         payload: Annotated[
             SlackCatchUpPayload,
             "What did I miss since X? Composes DMs, user/group mentions, participated-thread updates and channel activity. "
-            "Required: since. Optional: until, channels, cursor, obligation_cursor, limit_per_channel, max_total, "
+            "Required: since. Optional: until, channels, include_recent_dms, cursor, obligation_cursor, limit_per_channel, max_total, "
             "aggregate_threads, format. Follow next_cursor and next_obligation_cursor independently "
             "until null; use slack_read for truncated channel histories. Empty partial pages are not an all-clear.",
         ],
     ) -> str:
-        """Catch up on Slack: DMs, verified user/group mentions, recent participating-thread updates and scoped channel activity."""
+        """Catch up on Slack: optional all-recent IM/MPIM context, global requests, participating-thread updates and scoped channel activity."""
         return await _slack_catch_up_impl(
             ctx,
             payload.since,
@@ -2448,6 +2479,7 @@ def register_reads(mcp: FastMCP) -> None:
             payload.channels,
             payload.cursor,
             payload.obligation_cursor,
+            payload.include_recent_dms,
         )
 
     @mcp.tool(

@@ -63,6 +63,35 @@ member-channel pool when `until` is supplied (starred/unread otherwise).
 
 `slack_saved` accepts **1–50 items** (default 20), matching the live endpoint.
 
+## Recent direct-conversation context
+
+Set `include_recent_dms=true` to return **all active one-to-one and group DMs**
+(`im` / `mpim`) in the fixed scan window, including outbound-last and already
+handled exchanges. The default is `false` for compatibility. `channels` still
+controls channel activity independently: `channels=[]` with this flag scans
+recent DMs plus global requests, without opting in any normal channels.
+Omit `channels` to retain the tool's existing broad member-channel option.
+
+```json
+{"payload": {"since": "1794326400", "until": "1794385379", "channels": [], "include_recent_dms": true, "format": "json"}}
+```
+
+- Context is returned in **`dm_activity`**, separately from `channel_activity`
+  and `unanswered_dms`. Each conversation has its verified type, name, messages,
+  truncation flag and history cursor. It is information, not an assigned Todo.
+- Recent-DM discovery reuses the global IM/MPIM activity check; quiet DMs are
+  not added to the activity pool. Resolution never suppresses context.
+- Activity (including DMs) shares the existing output budget and `next_cursor`.
+  Reuse `include_recent_dms=true` and the same absolute window on every page;
+  drain each truncated DM history with `slack_read` as for channel histories.
+- `summary.dm_activity_coverage_complete` is conservative: only true when this
+  setting is enabled, discovery and the activity stream/history samples are
+  complete, and no earlier activity/discovery gap remains. Retain every earlier
+  error/flag; the final page cannot erase it. Obligation continuations do not
+  repeat recent-DM activity.
+- Existing tool builds reject the new parameter. Install this build and restart
+  the running MCP process before enabling it; reconnect alone does not reload it.
+
 ## Global requests
 
 Global DM/MPIM discovery uses the full membership list, not optional unread
