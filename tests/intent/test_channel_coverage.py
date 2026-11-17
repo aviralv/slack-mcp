@@ -37,7 +37,8 @@ def api_fixture(mock_ctx):
         if method == "stars.list":
             return {"items": []}
         if method == "users.conversations":
-            return {"channels": [{"id": cid, "unread_count": 0} for cid in members]}
+            return {"channels": [cid if isinstance(cid, dict) else {"id": cid, "unread_count": 0}
+                                 for cid in members]}
         if method == "search.messages":
             if kwargs["query"].startswith("from:"):
                 return {"messages": {"matches": []}}
@@ -52,6 +53,7 @@ def api_fixture(mock_ctx):
         if method == "conversations.info":
             cid = kwargs["channel"]
             info = {"id": cid, "name": cid.lower()}
+            info.update(next((m for m in members if isinstance(m, dict) and m["id"] == cid), {}))
             if cid in ("CPUBLICARCH", "CMEMBERARCH", "CPRIVATEARCH"):
                 info.update({"is_archived": True, "is_private": cid != "CPUBLICARCH",
                              "is_member": cid == "CMEMBERARCH"})
@@ -247,6 +249,113 @@ async def test_exposed_schema_has_scope_and_continuation():
     schema = tools["slack_catch_up"].inputSchema
     assert "channels" in str(schema)
     assert "cursor" in str(schema)
+    assert "include_recent_dms" in str(schema)
+    assert SlackCatchUpPayload(since=SINCE).include_recent_dms is False
+    assert SlackCatchUpPayload(since=SINCE, include_recent_dms=True).include_recent_dms is True
     assert SlackCatchUpPayload(since=SINCE, channels=[]).channels == []
     with pytest.raises(ValidationError):
         SlackCatchUpPayload(since=SINCE, channels=[""])
+
+
+async def test_recent_dm_flag_is_forwarded_by_registered_tool():
+    mcp = FastMCP("recent-dms")
+    register_reads(mcp)
+    with patch("slack_mcp.intent.reads._slack_catch_up_impl", new_callable=AsyncMock,
+               return_value="ok") as impl:
+        async with Client(mcp) as client:
+            await client.call_tool("slack_catch_up", {"payload": {
+                "since": SINCE, "until": UNTIL, "channels": [], "include_recent_dms": True,
+            }})
+    assert impl.await_args.args[-1] is True
+
+
+async def test_recent_dms_include_outbound_last_and_group_context_without_channels(mock_ctx, api_fixture):
+    members, histories, _, _ = api_fixture
+    members.extend([{"id": "DRECENT", "is_im": True, "user": "UOTHER"},
+                    {"id": "GRECENT", "is_mpim": True},
+                    {"id": "DQUIET", "is_im": True}])
+    histories["DRECENT"] = {"messages": [
+        {"user": "UME", "ts": TS, "text": "Thanks, handled."},
+        {"user": "UOTHER", "ts": str(float(TS) - 1), "text": "Useful context"},
+    ]}
+    histories["GRECENT"] = {"messages": [
+        {"user": "UME", "ts": TS, "text": "Group exchange, already replied."},
+    ]}
+    histories["C059"] = active("unwatched channel must not leak")
+    result = await catch_up(mock_ctx, channels=[], include_recent_dms=True)
+    assert set(result["dm_activity"]) == {"DRECENT", "GRECENT"}
+    assert result["dm_activity"]["DRECENT"]["channel_type"] == "im"
+    assert result["dm_activity"]["GRECENT"]["channel_type"] == "mpim"
+    assert len(result["dm_activity"]["DRECENT"]["messages"]) == 2
+    assert not result["unanswered_dms"]
+    assert not result["channel_activity"]
+    assert result["summary"]["dm_activity_coverage_complete"]
+
+
+async def test_recent_dm_setting_preserves_default_and_watched_channel_scope(mock_ctx, api_fixture):
+    members, histories, _, _ = api_fixture
+    members.append({"id": "DRECENT", "is_im": True})
+    histories["DRECENT"] = {"messages": [{"user": "UME", "ts": TS, "text": "already handled"}]}
+    histories["C001"] = active("watched")
+    histories["C002"] = active("not watched")
+    default = await catch_up(mock_ctx, channels=["C001"])
+    assert not default["dm_activity"]
+    assert not default["summary"]["dm_activity_coverage_complete"]
+    assert set(default["channel_activity"]) == {"C001"}
+    enabled = await catch_up(mock_ctx, channels=["C001"], include_recent_dms=True)
+    assert set(enabled["channel_activity"]) == {"C001"}
+    assert set(enabled["dm_activity"]) == {"DRECENT"}
+
+
+async def test_recent_dm_overflow_is_reachable_on_activity_cursor(mock_ctx, api_fixture):
+    members, histories, _, _ = api_fixture
+    for cid in ("D001", "D002"):
+        members.append({"id": cid, "is_im": True})
+        histories[cid] = {"messages": [{"user": "UME", "ts": TS, "text": cid}]}
+    first = await catch_up(mock_ctx, channels=[], include_recent_dms=True, max_total=1)
+    assert set(first["dm_activity"]) == {"D001"}
+    assert first["summary"]["items_returned"] == 1
+    assert first["next_cursor"]
+    assert not first["summary"]["dm_activity_coverage_complete"]
+    second = await catch_up(mock_ctx, include_recent_dms=True, max_total=1, cursor=first["next_cursor"])
+    assert set(second["dm_activity"]) == {"D002"}
+    assert second["next_cursor"] is None
+    assert second["summary"]["dm_activity_coverage_complete"]
+    assert not second["channel_activity"]
+
+
+async def test_recent_dm_history_truncation_is_not_complete(mock_ctx, api_fixture):
+    members, histories, _, _ = api_fixture
+    members.append({"id": "DRECENT", "is_im": True})
+    histories["DRECENT"] = {"messages": [{"user": "UME", "ts": TS, "text": "latest"}],
+                            "has_more": True, "response_metadata": {"next_cursor": "dm-history"}}
+    result = await catch_up(mock_ctx, channels=[], include_recent_dms=True)
+    assert result["dm_activity"]["DRECENT"]["next_cursor"] == "channel:dm-history"
+    assert result["summary"]["truncated_channels"] == ["DRECENT"]
+    assert not result["summary"]["dm_activity_coverage_complete"]
+
+
+async def test_recent_dm_discovery_error_survives_activity_continuation(mock_ctx, api_fixture):
+    members, histories, _, _ = api_fixture
+    members.extend([{"id": "DBROKEN", "is_im": True}, {"id": "DRECENT", "is_im": True}])
+    histories["DBROKEN"] = RuntimeError("DM access denied")
+    histories["DRECENT"] = {"messages": [{"user": "UME", "ts": TS, "text": "context"}]}
+    histories["C001"] = active("watched")
+    first = await catch_up(mock_ctx, channels=["C001"], include_recent_dms=True, max_total=1)
+    assert first["next_cursor"]
+    assert any(e["scope"] == "dm" and e["channel_id"] == "DBROKEN" for e in first["summary"]["errors"])
+    assert not first["summary"]["dm_activity_coverage_complete"]
+    second = await catch_up(mock_ctx, include_recent_dms=True, cursor=first["next_cursor"])
+    assert second["summary"]["previous_pages_incomplete"]
+    assert not second["summary"]["dm_activity_coverage_complete"]
+
+
+async def test_recent_dm_markdown_has_separate_context_section(mock_ctx, api_fixture):
+    members, histories, _, _ = api_fixture
+    members.append({"id": "DRECENT", "is_im": True})
+    histories["DRECENT"] = {"messages": [{"user": "UME", "ts": TS, "text": "handled exchange"}]}
+    raw = await _slack_catch_up_impl(mock_ctx, since=SINCE, until=UNTIL,
+                                   channels=[], include_recent_dms=True)
+    assert "Recent DM Activity (1 conversations)" in raw
+    assert "handled exchange" in raw
+    assert "Channel Activity (0 channels active)" in raw
