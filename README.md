@@ -156,7 +156,7 @@ requests whose source verification fails remain visibly unverified.
 
 ## How Auth Works
 
-1. Reuses existing cached credentials until Slack returns `invalid_auth`. When expected identity is configured, validates cached credentials against that user/workspace before use.
+1. Reuses existing cached credentials until Slack returns `invalid_auth`. When expected identity is configured, validates cached credentials against that user/workspace before use. This first cache load requires reachable `auth.test`; an outage can block startup even with a valid saved pair.
 2. Acquires from **Edge first, Firefox second** by default, at first setup or on refresh:
    - Edge: reads the explicitly selected profile **while Edge stays open**. It follows LevelDB's CURRENT manifest, verifies manifest/WAL/table-block checksums, requires declared logs/tables, reads only the exact Slack `localConfig_v2` records, and resolves the newest state independently for each origin key, and pairs its token candidates with the one unpartitioned `.slack.com` root `d` cookie. It decrypts supported macOS `v10` cookie data using the existing Edge Safe Storage item, verifying the schema-24 domain hash. External read-only `auth.test` must identify exactly one matching user/workspace pair before saving.
    - Firefox: retains SQLite extraction of the `xoxc-` token and raw `d` cookie, using private temporary directories. If expected identity is configured, Firefox must pass that same user/workspace check before saving; legacy unpinned Firefox-only setup remains supported.
