@@ -6,6 +6,7 @@ import re
 import shutil
 import sqlite3
 import tempfile
+import threading
 from pathlib import Path
 
 
@@ -29,6 +30,7 @@ class TokenManager:
     ):
         if not auth_sources or any(source not in ("edge", "firefox") for source in auth_sources):
             raise ValueError("auth_sources must contain edge and/or firefox")
+        self._refresh_lock = threading.RLock()
         self._token_path = token_path
         self._firefox_profile_base = firefox_profile_base
         self._auth_sources = auth_sources
@@ -41,28 +43,44 @@ class TokenManager:
 
     def get_credentials(self) -> tuple[str, str]:
         """Return (xoxc_token, d_cookie). Loads from file if not cached."""
-        if self._xoxc_token and self._d_cookie:
+        with self._refresh_lock:
+            if self._xoxc_token and self._d_cookie:
+                return self._xoxc_token, self._d_cookie
+            self._load_from_file()
             return self._xoxc_token, self._d_cookie
-        self._load_from_file()
-        return self._xoxc_token, self._d_cookie
 
     def invalidate(self):
         """Clear cached credentials, forcing reload on next access."""
-        self._xoxc_token = None
-        self._d_cookie = None
+        with self._refresh_lock:
+            self._xoxc_token = None
+            self._d_cookie = None
 
     def refresh(self) -> tuple[str, str]:
-        """Try configured sources in order. Never emit raw provider exceptions."""
+        """Serialize configured-source acquisition. Never emit raw provider exceptions."""
+        with self._refresh_lock:
+            return self._refresh_locked()
+
+    def refresh_after_failure(self, failed: tuple[str, str]) -> tuple[str, str]:
+        """Reuse another request's refreshed pair, or refresh under the same lock."""
+        with self._refresh_lock:
+            current = (self._xoxc_token, self._d_cookie)
+            if all(current) and current != failed:
+                return current
+            return self._refresh_locked()
+
+    def _refresh_locked(self) -> tuple[str, str]:
+        self.invalidate()
         failures = []
         for source in self._auth_sources:
             try:
-                if source == "edge":
-                    return self.refresh_from_edge()
-                return self.refresh_from_firefox()
+                pair = self.refresh_from_edge() if source == "edge" else self.refresh_from_firefox()
+                self._xoxc_token, self._d_cookie = pair
+                return pair
             except AuthenticationError as error:
                 failures.append(f"{source}: {error}")
             except Exception as error:
                 failures.append(f"{source}: acquisition failed ({type(error).__name__})")
+            self.invalidate()
         raise AuthenticationError("No credential source succeeded. " + "; ".join(failures))
 
     def refresh_from_edge(self) -> tuple[str, str]:
@@ -105,6 +123,7 @@ class TokenManager:
                 "Open app.slack.com in Firefox and sign in."
             )
 
+        self._validate_expected_identity(xoxc, d_cookie)
         self._xoxc_token = xoxc
         self._d_cookie = d_cookie
         self._save_to_file()
@@ -112,10 +131,27 @@ class TokenManager:
 
     def ensure_authenticated(self):
         """Load cached credentials, acquiring from configured sources if absent."""
-        if self._token_path.exists():
-            self._load_from_file()
-        else:
+        with self._refresh_lock:
+            if self._token_path.exists():
+                try:
+                    self._load_from_file()
+                    return
+                except AuthenticationError:
+                    pass
             self.refresh()
+
+    def _validate_expected_identity(self, token: str, cookie: str):
+        if not self._expected_user_id and not self._expected_workspace:
+            return  # Preserve legacy Firefox-only behavior without an identity pin.
+        if not self._expected_user_id or not self._expected_workspace:
+            raise AuthenticationError("Both expected_user_id and expected_workspace are required for identity pinning.")
+        from slack_mcp.edge_auth_probe import probe_credentials
+
+        result = probe_credentials(token, cookie, self._expected_user_id, self._expected_workspace)
+        if result.get("status") != "verified":
+            raise AuthenticationError(
+                f"Credentials did not verify the configured Slack user and workspace ({result['status']}); no pair cached or saved."
+            )
 
     def _load_from_file(self):
         if not self._token_path.exists():
@@ -124,13 +160,14 @@ class TokenManager:
                 "Run: slack-mcp-auth"
             )
         data = json.loads(self._token_path.read_text())
-        self._xoxc_token = data.get("xoxc_token")
-        self._d_cookie = data.get("d_cookie")
-        if not self._xoxc_token or not self._d_cookie:
+        token, cookie = data.get("xoxc_token"), data.get("d_cookie")
+        if not token or not cookie:
             raise AuthenticationError(
                 f"Token file missing xoxc_token or d_cookie: {self._token_path}\n"
                 "Run: slack-mcp-auth"
             )
+        self._validate_expected_identity(token, cookie)
+        self._xoxc_token, self._d_cookie = token, cookie
 
     def _save_to_file(self, source: str = "firefox-localstorage"):
         self._token_path.parent.mkdir(parents=True, exist_ok=True)
@@ -175,10 +212,10 @@ class TokenManager:
         if not db_file:
             return None
 
-        tmp = Path("/tmp/slack_mcp_ls.sqlite")
-        self._copy_sqlite(db_file, tmp)
-
+        temp_dir = tempfile.TemporaryDirectory(prefix="slack_mcp_ls-")
+        tmp = Path(temp_dir.name) / "localstorage.sqlite"
         try:
+            self._copy_sqlite(db_file, tmp)
             conn = sqlite3.connect(str(tmp))
             try:
                 rows = conn.execute("SELECT key, value, compression_type FROM data").fetchall()
@@ -202,17 +239,17 @@ class TokenManager:
 
             return max(tokens, key=len) if tokens else None
         finally:
-            self._cleanup_tmp(tmp)
+            temp_dir.cleanup()
 
     def _extract_d_cookie(self, profile: Path) -> str | None:
         cookie_src = profile / "cookies.sqlite"
         if not cookie_src.exists():
             return None
 
-        tmp = Path("/tmp/slack_mcp_cookies.sqlite")
-        self._copy_sqlite(cookie_src, tmp)
-
+        temp_dir = tempfile.TemporaryDirectory(prefix="slack_mcp_cookies-")
+        tmp = Path(temp_dir.name) / "cookies.sqlite"
         try:
+            self._copy_sqlite(cookie_src, tmp)
             conn = sqlite3.connect(str(tmp))
             try:
                 rows = conn.execute(
@@ -226,17 +263,7 @@ class TokenManager:
                 return None
             return rows[0][0]
         finally:
-            self._cleanup_tmp(tmp)
-
-    @staticmethod
-    def _cleanup_tmp(path: Path):
-        """Remove a temp SQLite file and its WAL/SHM companions."""
-        for suffix in ["", "-wal", "-shm"]:
-            p = path.parent / (path.name + suffix)
-            try:
-                p.unlink(missing_ok=True)
-            except OSError:
-                pass
+            temp_dir.cleanup()
 
 
 def main():

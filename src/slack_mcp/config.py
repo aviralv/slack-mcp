@@ -33,10 +33,10 @@ class SlackConfig(BaseSettings):
         default=False, description="Explicitly approve reading Microsoft Edge Safe Storage for Slack d-cookie decryption",
     )
     expected_user_id: str | None = Field(
-        default=None, description="Expected Slack user ID for Edge identity validation",
+        default=None, description="Expected Slack user ID for all sources and cached credentials when configured; required for Edge",
     )
     expected_workspace: str | None = Field(
-        default=None, description="Expected Slack workspace hostname, e.g. example.slack.com",
+        default=None, description="Expected workspace hostname for all sources and cached credentials when configured, e.g. example.slack.com",
     )
     base_url: str = Field(
         default="https://slack.com/api",
