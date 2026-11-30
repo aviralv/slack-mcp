@@ -11,9 +11,18 @@ dependencies = [
     "python-snappy>=0.7.0",
 ]
 
+[project.optional-dependencies]
+edge = [
+    "ccl-chromium-reader @ git+https://github.com/cclgroupltd/ccl_chromium_reader@7df3d3af10c629871cdfd9a93a12e825c5b3bcbd",
+    "cryptography>=42.0.0",
+]
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+[tool.hatch.metadata]
+allow-direct-references = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/slack_mcp"]

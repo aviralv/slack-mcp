@@ -56,10 +56,10 @@ async def _slack_call(
         if e.error == "invalid_auth":
             try:
                 auth.invalidate()
-                auth.refresh_from_firefox()
-            except AuthenticationError:
+                await asyncio.to_thread(auth.refresh)
+            except AuthenticationError as error:
                 raise SlackAPIError(
-                    "invalid_auth — token expired. Re-extract: slack-mcp-auth",
+                    f"invalid_auth — {error}. Re-extract: slack-mcp-auth",
                     method,
                 )
             xoxc, d_cookie = auth.get_credentials()

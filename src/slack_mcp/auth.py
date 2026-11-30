@@ -1,10 +1,11 @@
-"""Slack token management — read from file, re-extract from Firefox on failure."""
+"""Slack credentials with Edge-first acquisition and retained Firefox fallback."""
 
 import json
 import os
 import re
 import shutil
 import sqlite3
+import tempfile
 from pathlib import Path
 
 
@@ -18,9 +19,23 @@ class AuthenticationError(Exception):
 class TokenManager:
     """Manages Slack xoxc token + d cookie credentials."""
 
-    def __init__(self, token_path: Path, firefox_profile_base: Path):
+    def __init__(
+        self, token_path: Path, firefox_profile_base: Path, *,
+        auth_sources: tuple[str, ...] = ("edge", "firefox"),
+        edge_profile_path: Path | None = None,
+        expected_user_id: str | None = None,
+        expected_workspace: str | None = None,
+        edge_keychain_access: bool = False,
+    ):
+        if not auth_sources or any(source not in ("edge", "firefox") for source in auth_sources):
+            raise ValueError("auth_sources must contain edge and/or firefox")
         self._token_path = token_path
         self._firefox_profile_base = firefox_profile_base
+        self._auth_sources = auth_sources
+        self._edge_profile_path = edge_profile_path
+        self._expected_user_id = expected_user_id
+        self._expected_workspace = expected_workspace
+        self._edge_keychain_access = edge_keychain_access
         self._xoxc_token: str | None = None
         self._d_cookie: str | None = None
 
@@ -35,6 +50,37 @@ class TokenManager:
         """Clear cached credentials, forcing reload on next access."""
         self._xoxc_token = None
         self._d_cookie = None
+
+    def refresh(self) -> tuple[str, str]:
+        """Try configured sources in order. Never emit raw provider exceptions."""
+        failures = []
+        for source in self._auth_sources:
+            try:
+                if source == "edge":
+                    return self.refresh_from_edge()
+                return self.refresh_from_firefox()
+            except AuthenticationError as error:
+                failures.append(f"{source}: {error}")
+            except Exception as error:
+                failures.append(f"{source}: acquisition failed ({type(error).__name__})")
+        raise AuthenticationError("No credential source succeeded. " + "; ".join(failures))
+
+    def refresh_from_edge(self) -> tuple[str, str]:
+        """Acquire from the explicit Edge profile, verifying identity before saving."""
+        if not self._edge_profile_path or not self._expected_user_id or not self._expected_workspace:
+            raise AuthenticationError(
+                "Configure edge_profile_path, expected_user_id, and expected_workspace; "
+                "choose the Profile Path from edge://version."
+            )
+        from slack_mcp.edge_disk_auth import acquire_disk_credentials
+
+        token, cookie, _ = acquire_disk_credentials(
+            self._edge_profile_path, self._expected_user_id, self._expected_workspace,
+            allow_keychain=self._edge_keychain_access,
+        )
+        self._xoxc_token, self._d_cookie = token, cookie
+        self._save_to_file(source="edge-localstorage")
+        return token, cookie
 
     def refresh_from_firefox(self) -> tuple[str, str]:
         """Re-extract credentials from Firefox and save to file."""
@@ -65,11 +111,11 @@ class TokenManager:
         return xoxc, d_cookie
 
     def ensure_authenticated(self):
-        """Load credentials, extracting from Firefox if no token file exists."""
+        """Load cached credentials, acquiring from configured sources if absent."""
         if self._token_path.exists():
             self._load_from_file()
         else:
-            self.refresh_from_firefox()
+            self.refresh()
 
     def _load_from_file(self):
         if not self._token_path.exists():
@@ -86,16 +132,24 @@ class TokenManager:
                 "Run: slack-mcp-auth"
             )
 
-    def _save_to_file(self):
+    def _save_to_file(self, source: str = "firefox-localstorage"):
         self._token_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "xoxc_token": self._xoxc_token,
             "d_cookie": self._d_cookie,
-            "source": "firefox-localstorage",
+            "source": source,
             "note": "xoxc requires d cookie (raw/URL-encoded) for all API calls",
         }
-        self._token_path.write_text(json.dumps(payload, indent=2))
-        os.chmod(self._token_path, 0o600)
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", dir=self._token_path.parent, delete=False) as file:
+                tmp = Path(file.name)
+                os.fchmod(file.fileno(), 0o600)
+                json.dump(payload, file, indent=2)
+            os.replace(tmp, self._token_path)
+        finally:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
 
     # --- Firefox extraction ---
 
@@ -186,47 +240,31 @@ class TokenManager:
 
 
 def main():
-    """CLI entry point: extract Slack tokens from Firefox and save to disk."""
+    """Acquire and save credentials. Edge-first by default; Firefox stays available."""
     import argparse
+    from slack_mcp.config import SlackConfig
 
-    parser = argparse.ArgumentParser(
-        description="Extract Slack tokens from Firefox browser"
-    )
-    parser.add_argument(
-        "--token-path",
-        default=str(Path.home() / ".claude" / "tokens" / "slack-token.json"),
-        help="Where to save the token file",
-    )
-    parser.add_argument(
-        "--firefox-profiles",
-        default=str(Path.home() / "Library" / "Application Support" / "Firefox" / "Profiles"),
-        help="Firefox profiles base directory",
-    )
+    config = SlackConfig()
+    parser = argparse.ArgumentParser(description="Extract Slack credentials from Edge or Firefox")
+    parser.add_argument("--source", choices=("auto", "edge", "firefox"), default="auto")
+    parser.add_argument("--token-path", type=Path, default=config.token_path)
+    parser.add_argument("--firefox-profiles", type=Path, default=config.firefox_profile_base)
+    parser.add_argument("--edge-profile", type=Path, default=config.edge_profile_path,
+                        help="Exact Profile Path from edge://version; no profile auto-selection")
+    parser.add_argument("--expected-user", default=config.expected_user_id, help="Expected Slack user ID")
+    parser.add_argument("--expected-workspace", default=config.expected_workspace, help="Slack workspace hostname")
+    parser.add_argument("--allow-keychain-read", action="store_true", default=config.edge_keychain_access,
+                        help="Approve reading the one Microsoft Edge Safe Storage item for Slack cookie decryption")
     args = parser.parse_args()
-
-    mgr = TokenManager(Path(args.token_path), Path(args.firefox_profiles))
+    mgr = TokenManager(
+        args.token_path, args.firefox_profiles,
+        auth_sources=config.auth_sources if args.source == "auto" else (args.source,),
+        edge_profile_path=args.edge_profile, expected_user_id=args.expected_user,
+        expected_workspace=args.expected_workspace, edge_keychain_access=args.allow_keychain_read,
+    )
     try:
-        xoxc, d_cookie = mgr.refresh_from_firefox()
-        print(f"Extracted and saved to {args.token_path}")
-        print(f"  xoxc token: {xoxc[:40]}...")
-        print(f"  d cookie:   {d_cookie[:40]}...")
-
-        # Quick validation
-        try:
-            import httpx
-            r = httpx.post(
-                "https://slack.com/api/auth.test",
-                headers={"Authorization": f"Bearer {xoxc}"},
-                cookies={"d": d_cookie},
-            )
-            data = r.json()
-            if data.get("ok"):
-                print(f"  Validated: user={data['user']}, team={data['team']}")
-            else:
-                print(f"  Warning: auth.test returned {data.get('error')}")
-        except Exception as e:
-            print(f"  Skipped validation: {e}")
-
-    except AuthenticationError as e:
-        print(f"Error: {e}")
+        mgr.refresh()
+        print(f"Credentials saved to {args.token_path}; values are redacted.")
+    except AuthenticationError as error:
+        print(f"Error: {error}")
         raise SystemExit(1)

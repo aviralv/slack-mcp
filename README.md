@@ -1,21 +1,36 @@
 # slack-mcp
 
-Slack MCP server for Claude Code. 8 intent-shaped tools for searching, reading, writing, and navigating Slack — all powered by browser-extracted tokens from Firefox.
+Slack MCP server for Claude Code. 8 intent-shaped tools for searching, reading, writing, and navigating Slack, powered by credentials from Edge or Firefox.
 
 ## Prerequisites
 
 - macOS
-- [Firefox](https://www.mozilla.org/firefox/)
-- Signed into `app.slack.com` in Firefox
+- Edge with the optional `edge` dependency, or [Firefox](https://www.mozilla.org/firefox/)
+- Signed into `app.slack.com` in the selected browser
+- For Edge: the exact **Profile Path** from `edge://version`, expected Slack user ID, and workspace hostname. Multiple profiles are supported; the connector never guesses which one to use.
 
 ## Setup
 
 ```bash
-# Install
-uv tool install git+https://github.com/aviralv/slack-mcp.git
+# Install with Edge support (Firefox remains available)
+uv tool install 'slack-mcp[edge] @ git+https://github.com/aviralv/slack-mcp.git'
 
-# Extract tokens from Firefox (one-time, or when tokens expire)
-slack-mcp-auth
+# Choose the work profile explicitly; copy its Profile Path from edge://version.
+# Set these in the MCP server environment too, not only the setup shell.
+export SLACK_MCP_EDGE_PROFILE_PATH="$HOME/Library/Application Support/Microsoft Edge/Profile 2"
+export SLACK_MCP_EXPECTED_USER_ID="U_YOUR_SLACK_ID"
+export SLACK_MCP_EXPECTED_WORKSPACE="example.slack.com"
+
+# Explicitly consent to reading the one Edge Safe Storage Keychain item.
+# The host app also needs macOS app-data access to Microsoft Edge.app.
+export SLACK_MCP_EDGE_KEYCHAIN_ACCESS=true
+
+# Edge can stay open. Credentials are never printed.
+slack-mcp-auth --source edge
+
+# Firefox-only install / explicit acquisition is still supported:
+# uv tool install git+https://github.com/aviralv/slack-mcp.git
+# slack-mcp-auth --source firefox
 
 # Add to Claude Code
 claude mcp add slack-mcp -- slack-mcp
@@ -141,20 +156,41 @@ requests whose source verification fails remain visibly unverified.
 
 ## How Auth Works
 
-1. `slack-mcp-auth` reads Firefox's unencrypted SQLite storage:
-   - `xoxc-` token from `app.slack.com` localStorage
-   - `d` cookie from `cookies.sqlite`
-2. Saves both to `~/.claude/tokens/slack-token.json`
-3. The MCP server reads this file on startup
-4. On `invalid_auth`, re-extracts automatically from Firefox
+1. Reuses existing cached credentials until Slack returns `invalid_auth`.
+2. Acquires from **Edge first, Firefox second** by default, at first setup or on refresh:
+   - Edge: reads the explicitly selected profile **while Edge stays open**. It follows LevelDB's CURRENT manifest, reads only the exact Slack `localConfig_v2` records, selects the newest live value, and pairs its token candidates with the one unpartitioned `.slack.com` root `d` cookie. It decrypts supported macOS `v10` cookie data using the existing Edge Safe Storage item, verifying the schema-24 domain hash. External read-only `auth.test` must identify exactly one matching user/workspace pair before saving.
+   - Firefox: retains the existing SQLite extraction of the `xoxc-` token and raw `d` cookie.
+3. Saves the pair atomically with mode `0600` to `~/.claude/tokens/slack-token.json`. The credential file records its source; values are never printed.
 
-The `d` cookie lasts ~400 days. The `xoxc` token lifetime is less clear — re-extract if auth fails.
+`slack-mcp-auth --source edge|firefox` selects one source; `--source auto` uses configured order. `--edge-profile`, `--expected-user`, `--expected-workspace`, and `--allow-keychain-read` override setup environment variables for that invocation only.
+
+**Edge safeguards and limits:** acquisition makes no browser launch, profile copy, lock-file changes, broad browser-data dumps, Keychain modifications, or security/policy overrides. It decodes only exact Slack config values and reads only the exact Slack cookie row. It refuses debug/trace logging, partial/corrupt reads, missing active tables/logs, deleted latest records, conflicting records, unsupported cookie formats, and snapshots that change during reading. A changing snapshot can be retried with Edge left open. Keychain access requires explicit consent and may produce a normal user-controlled macOS prompt; permission must never be bypassed. A blocked source falls back to Firefox; if both fail, authentication remains unavailable.
+
+**Verified locally:** active Edge `Default` profile, plaintext Slack JSON with two token candidates, `v10`/schema-24 cookie decryption and domain-hash verification, and external `auth.test` matching the expected user/workspace. No browser was launched and no credentials were saved during this test. Other profiles/Edge versions, unattended Keychain prompts, token expiry/rotation, production connector recovery, and scanner coverage remain unverified. Re-extraction does not mint a new Slack session or bypass conditional access.
+
+For a local disk-acquisition test that **does not save credentials**, leave Edge open and run:
+
+```bash
+PYTHONPATH=src .venv/bin/python -m slack_mcp.edge_disk_auth \
+  --edge-profile "$SLACK_MCP_EDGE_PROFILE_PATH" \
+  --expected-user "$SLACK_MCP_EXPECTED_USER_ID" \
+  --expected-workspace "$SLACK_MCP_EXPECTED_WORKSPACE" --allow-keychain-read
+```
+
+For an access-only check without Keychain access, use `python -m slack_mcp.edge_disk_probe --edge-profile PATH`. Add `--inspect-slack-token --expected-workspace HOST` to check the exact Slack config format; it emits counts, not tokens.
+
+The `d` cookie's observed lifetime was approximately 400 days in prior experiments; current policy and `xoxc` lifetime remain unverified.
 
 ## Configuration
 
-All settings have sensible defaults. Override via environment variables:
+Override via environment variables. Edge requires an explicit profile and expected identity; these values have no automatic defaults:
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `SLACK_MCP_TOKEN_PATH` | `~/.claude/tokens/slack-token.json` | Token file location |
 | `SLACK_MCP_FIREFOX_PROFILE_BASE` | `~/Library/Application Support/Firefox/Profiles` | Firefox profiles directory |
+| `SLACK_MCP_AUTH_SOURCES` | `["edge","firefox"]` | JSON array in acquisition order; use `["firefox"]` to retain Firefox-only behavior |
+| `SLACK_MCP_EDGE_PROFILE_PATH` | unset | Exact profile directory from `edge://version` (`Default`, `Profile 1`, etc.); never guessed |
+| `SLACK_MCP_EDGE_KEYCHAIN_ACCESS` | `false` | Explicit consent to read only Microsoft Edge Safe Storage for Slack cookie decryption; does not grant OS permissions |
+| `SLACK_MCP_EXPECTED_USER_ID` | unset | Slack user ID for Edge identity validation |
+| `SLACK_MCP_EXPECTED_WORKSPACE` | unset | Workspace hostname for Edge identity validation, e.g. `example.slack.com` |
