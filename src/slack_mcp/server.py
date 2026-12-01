@@ -1,5 +1,6 @@
 """Slack MCP server — entry point."""
 
+import asyncio
 from contextlib import asynccontextmanager
 
 from fastmcp import FastMCP
@@ -17,10 +18,15 @@ async def lifespan(server: FastMCP):
     setup_logging()
 
     config = SlackConfig()
-    auth = TokenManager(config.token_path, config.firefox_profile_base)
+    auth = TokenManager(
+        config.token_path, config.firefox_profile_base,
+        auth_sources=config.auth_sources, edge_profile_path=config.edge_profile_path,
+        expected_user_id=config.expected_user_id, expected_workspace=config.expected_workspace,
+        edge_keychain_access=config.edge_keychain_access,
+    )
 
     try:
-        auth.ensure_authenticated()
+        await asyncio.to_thread(auth.ensure_authenticated)
     except AuthenticationError as e:
         raise RuntimeError(
             f"Slack authentication failed: {e}\n"

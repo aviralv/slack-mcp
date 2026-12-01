@@ -46,7 +46,7 @@ async def _slack_call(
     Pass _cb via kwargs to enable circuit breaker (popped before API call).
     """
     cb = kwargs.pop("_cb", None)
-    xoxc, d_cookie = auth.get_credentials()
+    xoxc, d_cookie = await asyncio.to_thread(auth.get_credentials)
     try:
         async with SlackClient(config.base_url, xoxc, d_cookie, cb=cb) as client:
             return await client.api_call(method, **kwargs)
@@ -55,14 +55,12 @@ async def _slack_call(
     except SlackAPIError as e:
         if e.error == "invalid_auth":
             try:
-                auth.invalidate()
-                auth.refresh_from_firefox()
-            except AuthenticationError:
+                xoxc, d_cookie = await asyncio.to_thread(auth.refresh_after_failure, (xoxc, d_cookie))
+            except AuthenticationError as error:
                 raise SlackAPIError(
-                    "invalid_auth — token expired. Re-extract: slack-mcp-auth",
+                    f"invalid_auth — {error}. Re-extract: slack-mcp-auth",
                     method,
                 )
-            xoxc, d_cookie = auth.get_credentials()
             async with SlackClient(config.base_url, xoxc, d_cookie, cb=cb) as client:
                 return await client.api_call(method, **kwargs)
         raise
@@ -75,7 +73,7 @@ async def _slack_call_with_client(client: SlackClient, method: str, **kwargs) ->
 
 async def _slack_download(auth: TokenManager, config: SlackConfig, url: str) -> bytes:
     """Download raw bytes from a Slack URL with authentication."""
-    xoxc, d_cookie = auth.get_credentials()
+    xoxc, d_cookie = await asyncio.to_thread(auth.get_credentials)
     async with SlackClient(config.base_url, xoxc, d_cookie) as client:
         return await client.download(url)
 
@@ -91,7 +89,7 @@ async def _slack_upload_external(
     thread_ts: str | None = None,
 ) -> dict:
     """Upload a local file to Slack using the external upload flow."""
-    xoxc, d_cookie = auth.get_credentials()
+    xoxc, d_cookie = await asyncio.to_thread(auth.get_credentials)
     async with SlackClient(config.base_url, xoxc, d_cookie) as client:
         return await client.upload_external(
             channel=channel,

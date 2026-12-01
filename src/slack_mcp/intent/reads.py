@@ -470,7 +470,7 @@ async def _slack_read_impl(
 
     if isinstance(payload, ReadChannels):
         cb = _get_cb(ctx)
-        xoxc, d_cookie = auth.get_credentials()
+        xoxc, d_cookie = await asyncio.to_thread(auth.get_credentials)
         sem = asyncio.Semaphore(10)  # matches existing slack_batch_history semaphore
 
         async with SlackClient(config.base_url, xoxc, d_cookie, cb=cb) as client:
@@ -1047,7 +1047,7 @@ async def _slack_catch_up_impl(
         remaining_channels, previous_pages_incomplete = _decode_catch_up_cursor(
             cursor, since_unix, until_unix
         )
-    xoxc, d_cookie = auth.get_credentials()
+    xoxc, d_cookie = await asyncio.to_thread(auth.get_credentials)
     obligation_key = xoxc + d_cookie
     queued_obligations = (
         _decode_obligation_cursor(obligation_cursor, since_unix, until_unix, obligation_key)
